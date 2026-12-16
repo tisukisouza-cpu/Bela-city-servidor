@@ -1,0 +1,39 @@
+# Bela City no Render FREE (sem cartão) — Blueprint.
+# Como subir: arquivos na RAIZ de um repositório do GitHub, depois no Render:
+#   New > Blueprint > escolhe o repositório > Deploy Blueprint.
+#
+# Honesto sobre o free:
+# - O serviço web DORME depois de ~15 min sem tráfego e demora ~1 min pra
+#   acordar na primeira entrada (HTTP ou WebSocket).
+# - O Postgres free NÃO dorme com o serviço (contas sobrevivem ao sono),
+#   mas EXPIRA 30 dias depois de criado (+14 dias de carência pra fazer
+#   upgrade pago; depois disso o Render apaga o banco e as contas).
+#   Antes de vencer: migrar pra VPS/pago ou criar outro banco e migrar.
+# - Só pode existir 1 Postgres free por workspace no Render. Se já tiver
+#   outro, o Blueprint pode falhar — apaga o outro ou usa o existente.
+# - Região virginia (EUA, costa leste): a mais perto do Brasil no Render.
+#   Serviço e banco na MESMA região pra conexão interna rápida.
+
+services:
+  - type: web
+    name: bela-city-servidor
+    runtime: python
+    region: virginia
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python servidor.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.3"
+      # O Render injeta PORT sozinho; o servidor.py lê essa variável.
+      # DATABASE_URL vem do Postgres abaixo (nunca colar senha no GitHub).
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bela-city-db
+          property: connectionString
+
+databases:
+  - name: bela-city-db
+    plan: free
+    region: virginia
