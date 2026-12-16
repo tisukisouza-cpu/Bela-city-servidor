@@ -19,6 +19,20 @@ Protocolo: JSON por mensagem WebSocket.
   cliente -> {"tipo":"pos","x":..,"y":..,"z":..,"ry":..}
   servidor -> {"tipo":"pos","id":N,"x":..,...}   (pros outros)
   servidor -> {"tipo":"saiu","id":N}
+  cliente -> {"tipo":"visual","aparencia":{...}}  (genero/roupa/cabelo/
+             tatuagem etc.; guardada e repassada pros outros, e quem
+             entra depois recebe a de quem ja esta online)
+  servidor -> {"tipo":"visual","id":N,"aparencia":{...}}
+  pos pode trazer extras do carro: "carro" (modelo ou ""), "dirigindo"
+  (bool), "rx"/"rz" (inclinacao), "dir" (volante), "vel" e, a pe com
+  carro estacionado, "cx"/"cy"/"cz"/"cry" (onde o carro ficou).
+  Cliente novo com servidor velho: visual/extras sao ignorados e o
+  jogo segue como antes (so posicao). Servidor novo com cliente
+  velho: extras sao ignorados pelo cliente velho.
+- Aparencia NA CONTA: o visual enviado fica salvo no banco junto da
+  conta e volta no login_ok ({"visual": {...}}), entao a roupa
+  escolhida no criador vale ao reabrir o jogo, relogar e ate em
+  outro celular — desinstalar o APK nao apaga mais a roupa.
 """
 import asyncio
 import hashlib
@@ -105,7 +119,12 @@ class BancoContas:
                     cur.execute(
                         "CREATE TABLE IF NOT EXISTS contas ("
                         "id BIGSERIAL PRIMARY KEY, "
-                        "usuario TEXT NOT NULL, sal TEXT NOT NULL, hash TEXT NOT NULL)"
+                        "usuario TEXT NOT NULL, sal TEXT NOT NULL, hash TEXT NOT NULL, "
+                        "visual TEXT)"
+                    )
+                    # Banco antigo (sem a coluna): migra sem perder contas.
+                    cur.execute(
+                        "ALTER TABLE contas ADD COLUMN IF NOT EXISTS visual TEXT"
                     )
                     cur.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS contas_usuario_lower_idx "
@@ -116,8 +135,13 @@ class BancoContas:
                     "CREATE TABLE IF NOT EXISTS contas ("
                     "id INTEGER PRIMARY KEY, "
                     "usuario TEXT NOT NULL UNIQUE COLLATE NOCASE, "
-                    "sal TEXT NOT NULL, hash TEXT NOT NULL)"
+                    "sal TEXT NOT NULL, hash TEXT NOT NULL, visual TEXT)"
                 )
+                colunas = [linha[1] for linha in
+                           self.conn.execute("PRAGMA table_info(contas)")]
+                if "visual" not in colunas:
+                    self.conn.execute(
+                        "ALTER TABLE contas ADD COLUMN visual TEXT")
                 self.conn.commit()
 
     def _eh_unico(self, e) -> bool:
@@ -206,9 +230,89 @@ class BancoContas:
             return None, "Usuário ou senha errados."
         return linha[0], None
 
+    def buscar_visual(self, uid):
+        """Aparencia salva na conta (dict) ou None."""
+        def op():
+            if self.tipo == "postgres":
+                with self.conn.cursor() as cur:
+                    cur.execute("SELECT visual FROM contas WHERE id = %s", (uid,))
+                    return cur.fetchone()
+            return self.conn.execute(
+                "SELECT visual FROM contas WHERE id = ?", (uid,)).fetchone()
+        try:
+            linha = self._rodar(op)
+        except Exception as e:
+            print(f"[banco] erro ao buscar visual: {type(e).__name__}: {e}", flush=True)
+            return None
+        if not linha or not linha[0]:
+            return None
+        try:
+            return sanitizar_visual(json.loads(linha[0]))
+        except (ValueError, TypeError):
+            return None
+
+    def salvar_visual(self, uid, visual):
+        texto = json.dumps(visual)
+        def op():
+            if self.tipo == "postgres":
+                with self.conn.cursor() as cur:
+                    cur.execute("UPDATE contas SET visual = %s WHERE id = %s",
+                                (texto, uid))
+            else:
+                self.conn.execute("UPDATE contas SET visual = ? WHERE id = ?",
+                                  (texto, uid))
+                self.conn.commit()
+        try:
+            self._rodar(op)
+        except Exception as e:
+            print(f"[banco] erro ao salvar visual: {type(e).__name__}: {e}", flush=True)
+
 
 banco = BancoContas()
-jogadores = {}  # websocket -> {"id": int, "usuario": str}
+jogadores = {}  # websocket -> {"id": int, "usuario": str, "visual": dict|None}
+
+# Chaves de aparencia aceitas (as mesmas vars personagem_* do
+# Configuracoes do jogo). Valor sempre texto curto; tatuagens sao
+# sub-dicionarios regiao -> arte, tambem so texto curto.
+CHAVES_VISUAL = {
+    "genero", "pele", "cabelo", "cor_cabelo", "topo", "baixo", "calcado",
+    "mascara", "cordao", "batom", "sombra",
+    "masc_topo", "masc_baixo", "masc_calcado", "masc_cabelo", "masc_mascara",
+}
+CHAVES_VISUAL_DICT = {"tatuagens_fem", "tatuagens_masc"}
+
+
+def _texto_curto(v, limite=40):
+    return str(v)[:limite] if isinstance(v, str) else None
+
+
+def sanitizar_visual(bruto):
+    if not isinstance(bruto, dict):
+        return None
+    limpo = {}
+    for chave in CHAVES_VISUAL:
+        v = _texto_curto(bruto.get(chave))
+        if v:
+            limpo[chave] = v
+    for chave in CHAVES_VISUAL_DICT:
+        sub = bruto.get(chave)
+        if isinstance(sub, dict):
+            limpo[chave] = {}
+            for k, bruto_v in list(sub.items())[:12]:
+                v = _texto_curto(bruto_v)
+                if v is not None:
+                    limpo[chave][str(k)[:30]] = v
+    return limpo or None
+
+
+def _num(m, chave, limite=10000.0):
+    try:
+        v = float(m.get(chave, 0))
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v or v in (float("inf"), float("-inf")):
+        return 0.0
+    return max(-limite, min(limite, v))
 
 
 def _resposta_health():
@@ -307,15 +411,37 @@ async def atender(ws, *_args):
                 if any(j["id"] == uid for j in jogadores.values()):
                     await ws.send(json.dumps({"tipo": "erro", "msg": "Essa conta já está no jogo."}))
                     continue
-                eu = {"id": uid, "usuario": usuario}
+                visual_conta = await asyncio.to_thread(banco.buscar_visual, uid)
+                eu = {"id": uid, "usuario": usuario, "visual": visual_conta}
                 jogadores[ws] = eu
-                await ws.send(json.dumps({"tipo": "login_ok", "id": uid,
-                                          "online": len(jogadores)}))
+                resposta = {"tipo": "login_ok", "id": uid,
+                            "online": len(jogadores)}
+                if visual_conta:
+                    # Roupa salva na conta: o cliente aplica ao entrar
+                    # (vale reabrindo o jogo e em outro celular).
+                    resposta["visual"] = visual_conta
+                await ws.send(json.dumps(resposta))
+                # Quem entra ve a roupa de quem ja estava online.
+                for outro_ws, outro in list(jogadores.items()):
+                    if outro_ws is not ws and outro.get("visual"):
+                        await ws.send(json.dumps({
+                            "tipo": "visual", "id": outro["id"],
+                            "aparencia": outro["visual"],
+                        }))
                 print(f"[+] {usuario} entrou ({len(jogadores)} online)", flush=True)
             elif tipo == "chat":
                 texto = str(m.get("texto", "")).strip()[:120]
                 if texto:
                     await espalhar({"tipo": "chat", "texto": texto})
+            elif tipo == "visual":
+                visual = sanitizar_visual(m.get("aparencia"))
+                if visual:
+                    eu["visual"] = visual
+                    await asyncio.to_thread(banco.salvar_visual, eu["id"], visual)
+                    await espalhar(
+                        {"tipo": "visual", "id": eu["id"], "aparencia": visual},
+                        menos=ws,
+                    )
             elif tipo == "pos":
                 try:
                     msg = {"tipo": "pos", "id": eu["id"],
@@ -323,6 +449,16 @@ async def atender(ws, *_args):
                            "z": float(m["z"]), "ry": float(m.get("ry", 0))}
                 except (KeyError, TypeError, ValueError):
                     continue
+                # Extras do carro (cliente novo): modelo, se esta
+                # dirigindo, inclinacao, volante, velocidade e onde
+                # o carro ficou estacionado quando esta a pe.
+                carro = _texto_curto(m.get("carro"), 24)
+                if carro is not None:
+                    msg["carro"] = carro
+                    msg["dirigindo"] = bool(m.get("dirigindo", False))
+                    for chave in ("rx", "rz", "dir", "vel",
+                                  "cx", "cy", "cz", "cry"):
+                        msg[chave] = _num(m, chave)
                 await espalhar(msg, menos=ws)
     except websockets.ConnectionClosed:
         pass
@@ -339,7 +475,7 @@ async def main():
         atender,
         hosts,
         PORTA,
-        max_size=4096,
+        max_size=16384,
         ping_interval=20,
         ping_timeout=20,
         process_request=processar_http,
