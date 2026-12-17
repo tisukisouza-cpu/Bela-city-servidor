@@ -19,6 +19,11 @@ Protocolo: JSON por mensagem WebSocket.
   cliente -> {"tipo":"pos","x":..,"y":..,"z":..,"ry":..}
   servidor -> {"tipo":"pos","id":N,"x":..,...}   (pros outros)
   servidor -> {"tipo":"saiu","id":N}
+  cliente -> {"tipo":"voz","seq":N,"dados":"<base64>"}  (VOIP
+             push-to-talk: pacote de audio de 40 ms, ADPCM 16 kHz;
+             repassado SO pra quem esta a ate 40 m de quem fala,
+             pela ultima posicao conhecida; nada e gravado)
+  servidor -> {"tipo":"voz","id":N,"seq":N,"dados":"<base64>"}
   cliente -> {"tipo":"visual","aparencia":{...}}  (genero/roupa/cabelo/
              tatuagem etc.; guardada e repassada pros outros, e quem
              entra depois recebe a de quem ja esta online)
@@ -35,13 +40,16 @@ Protocolo: JSON por mensagem WebSocket.
   outro celular — desinstalar o APK nao apaga mais a roupa.
 """
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sqlite3
 import threading
+import time
 
 import websockets
 
@@ -55,6 +63,15 @@ except Exception:  # websockets 12 (API legada, process_request devolve tupla)
 PORTA = int(os.environ.get("PORT", "7777"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 MAX_JOGADORES = int(os.environ.get("MAX_JOGADORES", "200"))
+
+# VOIP por proximidade: alcance em metros, tamanho maximo do
+# pacote de voz (base64 de 320 bytes ADPCM = 428 chars; teto com
+# folga) e taxa maxima por jogador (pacote legitimo = 25/s de
+# 40 ms; teto 30/s com rajada curta, anti-abuso/flood).
+VOZ_ALCANCE_M = 40.0
+VOZ_MAX_BASE64 = 1024
+VOZ_TAXA_POR_SEG = 30.0
+VOZ_RAJADA = 45.0
 
 
 def hash_senha(senha: str, sal: str) -> str:
@@ -361,6 +378,47 @@ def processar_http(conexao_ou_caminho, requisicao_ou_headers=None):
     return None
 
 
+async def espalhar_perto(msg: dict, origem_ws, origem_pos):
+    """Repassa so pra quem esta perto de quem fala (VOIP).
+
+    Usa a ultima posicao conhecida de cada jogador. Quem ainda
+    nao mandou posicao (acabou de logar) nao recebe voz.
+    """
+    if origem_pos is None:
+        return
+    texto = json.dumps(msg)
+    mortos = []
+    for ws, j in list(jogadores.items()):
+        if ws is origem_ws:
+            continue
+        pos = j.get("pos")
+        if pos is None:
+            continue
+        dist = math.dist(origem_pos, pos)
+        if dist > VOZ_ALCANCE_M:
+            continue
+        try:
+            await ws.send(texto)
+        except Exception:
+            mortos.append(ws)
+    for ws in mortos:
+        jogadores.pop(ws, None)
+
+
+def _voz_permitida(eu) -> bool:
+    """Token bucket por jogador: limita pacotes de voz/s."""
+    agora = time.monotonic()
+    tokens = eu.get("voz_tokens", VOZ_RAJADA)
+    ultimo = eu.get("voz_ultimo", agora)
+    tokens = min(VOZ_RAJADA, tokens + (agora - ultimo) * VOZ_TAXA_POR_SEG)
+    eu["voz_ultimo"] = agora
+    if tokens < 1.0:
+        eu["voz_tokens"] = tokens
+        return False
+    eu["voz_tokens"] = tokens - 1.0
+    return True
+
+
 async def espalhar(msg: dict, menos=None):
     texto = json.dumps(msg)
     mortos = []
@@ -412,7 +470,9 @@ async def atender(ws, *_args):
                     await ws.send(json.dumps({"tipo": "erro", "msg": "Essa conta já está no jogo."}))
                     continue
                 visual_conta = await asyncio.to_thread(banco.buscar_visual, uid)
-                eu = {"id": uid, "usuario": usuario, "visual": visual_conta}
+                eu = {"id": uid, "usuario": usuario, "visual": visual_conta,
+                      "pos": None, "voz_tokens": VOZ_RAJADA,
+                      "voz_ultimo": time.monotonic()}
                 jogadores[ws] = eu
                 resposta = {"tipo": "login_ok", "id": uid,
                             "online": len(jogadores)}
@@ -449,6 +509,9 @@ async def atender(ws, *_args):
                            "z": float(m["z"]), "ry": float(m.get("ry", 0))}
                 except (KeyError, TypeError, ValueError):
                     continue
+                # Ultima posicao conhecida: e ela que decide quem
+                # ouve a voz de quem (VOIP por proximidade).
+                eu["pos"] = (_num(m, "x"), _num(m, "y"), _num(m, "z"))
                 # Extras do carro (cliente novo): modelo, se esta
                 # dirigindo, inclinacao, volante, velocidade e onde
                 # o carro ficou estacionado quando esta a pe.
@@ -460,6 +523,30 @@ async def atender(ws, *_args):
                                   "cx", "cy", "cz", "cry"):
                         msg[chave] = _num(m, chave)
                 await espalhar(msg, menos=ws)
+            elif tipo == "voz":
+                # VOIP push-to-talk: valida tamanho/formato e taxa,
+                # repassa so pra perto. Audio nunca e gravado.
+                dados = m.get("dados")
+                if not isinstance(dados, str) or not dados \
+                        or len(dados) > VOZ_MAX_BASE64:
+                    continue
+                try:
+                    bruto = base64.b64decode(dados, validate=True)
+                except (ValueError, TypeError):
+                    continue
+                if not bruto or len(bruto) > 768:
+                    continue
+                if not _voz_permitida(eu):
+                    continue
+                try:
+                    seq = int(m.get("seq", 0)) % 65536
+                except (TypeError, ValueError):
+                    seq = 0
+                await espalhar_perto(
+                    {"tipo": "voz", "id": eu["id"], "seq": seq,
+                     "dados": dados},
+                    ws, eu.get("pos"),
+                )
     except websockets.ConnectionClosed:
         pass
     finally:
