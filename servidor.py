@@ -287,6 +287,130 @@ class BancoContas:
 
 banco = BancoContas()
 jogadores = {}  # websocket -> {"id": int, "usuario": str, "visual": dict|None}
+# Arena PvP: salas em memoria (somem se o servidor reiniciar).
+salas_arena = {}
+_proxima_sala = [1]
+ARMAS_ARENA = {"ak47", "ak_dourada", "g36c"}
+
+
+def _sala_publica(sala):
+    return {"id": sala["id"], "nome": sala["nome"], "modo": sala["modo"],
+            "tempo": sala["tempo"], "partidas": sala["partidas"],
+            "arma": sala["arma"], "tem_senha": bool(sala["senha"]),
+            "jogadores": len(sala["membros"]), "capacidade": sala["modo"] * 2,
+            "placar_a": sala["placar_a"], "placar_b": sala["placar_b"]}
+
+
+async def _mandar_salas(ws=None):
+    msg = {"tipo": "arena_salas",
+           "salas": [_sala_publica(x) for x in salas_arena.values()]}
+    if ws is not None:
+        await ws.send(json.dumps(msg))
+    else:
+        await espalhar(msg)
+
+
+async def _sair_arena(ws, eu, avisar=True):
+    sid = eu.get("arena_id")
+    if not sid:
+        return
+    eu["arena_id"] = None
+    sala = salas_arena.get(sid)
+    if sala:
+        sala["membros"].pop(ws, None)
+        for outro in list(sala["membros"]):
+            try:
+                await outro.send(json.dumps(
+                    {"tipo": "arena_saiu_jogador", "id": eu["id"]}))
+            except Exception:
+                pass
+        if not sala["membros"]:
+            salas_arena.pop(sid, None)
+        elif sala.get("estado") == "jogando":
+            # Um time ficou sem ninguem: partida acaba.
+            if _membros_time(sala, "A") == 0:
+                await _fim_arena(sala, "B")
+            elif _membros_time(sala, "B") == 0:
+                await _fim_arena(sala, "A")
+    if avisar:
+        await _mandar_salas()
+
+
+async def _fim_arena(sala, vencedor):
+    for ws in list(sala["membros"]):
+        j = jogadores.get(ws)
+        if j:
+            j["arena_id"] = None
+        try:
+            await ws.send(json.dumps({
+                "tipo": "arena_fim", "vencedor": vencedor,
+                "placar_a": sala["placar_a"], "placar_b": sala["placar_b"]}))
+        except Exception:
+            pass
+    salas_arena.pop(sala["id"], None)
+    await _mandar_salas()
+
+
+async def _avisar_sala(sala, msg):
+    for membro in list(sala["membros"]):
+        try:
+            await membro.send(json.dumps(msg))
+        except Exception:
+            pass
+
+
+def _vivos_time(sala, time_jogador):
+    return sum(1 for info in sala["membros"].values()
+               if info["time"] == time_jogador and info.get("vivo", True))
+
+
+def _membros_time(sala, time_jogador):
+    return sum(1 for info in sala["membros"].values()
+               if info["time"] == time_jogador)
+
+
+async def _round_acabou(sala, vencedor_round):
+    # Rounds (Amado 15:56): placar = rounds vencidos; 5/8/10
+    # vitorias fecha a partida. Round novo: todos voltam pro
+    # spawn do seu lado CONGELADOS por 10 s (contagem), depois
+    # libera. Vale 1x1 e equipe (wipe do time = round).
+    if vencedor_round == "A":
+        sala["placar_a"] += 1
+    else:
+        sala["placar_b"] += 1
+    if max(sala["placar_a"], sala["placar_b"]) >= sala["partidas"]:
+        await _fim_arena(sala, vencedor_round)
+        return
+    sala["estado"] = "contagem"
+    sala["round"] += 1
+    sala["contagem_fim"] = time.time() + 10
+    for ws_m, info in sala["membros"].items():
+        info["vivo"] = True
+        j = jogadores.get(ws_m)
+        if j:
+            j["arena_hp"] = 100
+    await _avisar_sala(sala, {
+        "tipo": "arena_round", "round": sala["round"],
+        "vencedor_round": vencedor_round,
+        "placar_a": sala["placar_a"], "placar_b": sala["placar_b"],
+        "contagem": 10})
+    asyncio.create_task(_liberar_round(sala["id"], sala["round"]))
+
+
+async def _liberar_round(sid, round_num):
+    await asyncio.sleep(10)
+    sala = salas_arena.get(sid)
+    if not sala or sala.get("round") != round_num \
+            or sala.get("estado") != "contagem":
+        return
+    if time.time() >= sala["fim"]:
+        vencedor = "A" if sala["placar_a"] >= sala["placar_b"] else "B"
+        await _fim_arena(sala, vencedor)
+        return
+    sala["estado"] = "jogando"
+    await _avisar_sala(sala, {"tipo": "arena_round_inicio",
+                              "round": round_num})
+
 
 # Chaves de aparencia aceitas (as mesmas vars personagem_* do
 # Configuracoes do jogo). Valor sempre texto curto; tatuagens sao
@@ -472,7 +596,8 @@ async def atender(ws, *_args):
                 visual_conta = await asyncio.to_thread(banco.buscar_visual, uid)
                 eu = {"id": uid, "usuario": usuario, "visual": visual_conta,
                       "pos": None, "voz_tokens": VOZ_RAJADA,
-                      "voz_ultimo": time.monotonic()}
+                      "voz_ultimo": time.monotonic(), "arena_id": None,
+                      "arena_time": "", "arena_hp": 100}
                 jogadores[ws] = eu
                 resposta = {"tipo": "login_ok", "id": uid,
                             "online": len(jogadores)}
@@ -522,7 +647,156 @@ async def atender(ws, *_args):
                     for chave in ("rx", "rz", "dir", "vel",
                                   "cx", "cy", "cz", "cry"):
                         msg[chave] = _num(m, chave)
+                    msg["arena"] = int(eu.get("arena_id") or 0)
+                    arma_arena = _texto_curto(m.get("arena_arma"), 24)
+                    msg["arena_arma"] = arma_arena if (
+                        eu.get("arena_id") and arma_arena in ARMAS_ARENA) else ""
+                    msg["celular"] = bool(m.get("celular", False))
                 await espalhar(msg, menos=ws)
+            elif tipo in ("arena_listar", "arena_criar", "arena_entrar",
+                          "arena_sair", "arena_tiro"):
+                if tipo == "arena_listar":
+                    await _mandar_salas(ws)
+                elif tipo == "arena_sair":
+                    await _sair_arena(ws, eu)
+                elif tipo == "arena_tiro":
+                    sala = salas_arena.get(eu.get("arena_id") or 0)
+                    if sala and sala.get("estado") == "jogando" \
+                            and eu.get("arena_hp", 0) > 0:
+                        if time.time() >= sala["fim"]:
+                            vencedor = ("A" if sala["placar_a"] >= sala["placar_b"]
+                                        else "B")
+                            await _fim_arena(sala, vencedor)
+                        else:
+                            try:
+                                alvo_id = int(m.get("alvo", 0))
+                            except (TypeError, ValueError):
+                                alvo_id = 0
+                            for outro_ws, info in list(sala["membros"].items()):
+                                outro = jogadores.get(outro_ws)
+                                if (outro and outro["id"] == alvo_id
+                                        and info["time"] != eu["arena_time"]
+                                        and info.get("vivo", True)):
+                                    headshot = bool(m.get("headshot"))
+                                    # Dano arena (Amado 19:22): corpo 10 (10 tiros), cabeca 100 (1 tiro).
+                                    outro["arena_hp"] -= 100 if headshot else 10
+                                    morreu = outro["arena_hp"] <= 0
+                                    if morreu:
+                                        outro["arena_hp"] = 0
+                                        info["vivo"] = False
+                                    aviso = {"tipo": "arena_dano",
+                                             "alvo": alvo_id,
+                                             "hp": outro["arena_hp"],
+                                             "morreu": morreu,
+                                             "headshot": headshot,
+                                             "placar_a": sala["placar_a"],
+                                             "placar_b": sala["placar_b"]}
+                                    await _avisar_sala(sala, aviso)
+                                    # Wipe do time alvo = round do
+                                    # atirador (1x1: morreu, acabou).
+                                    if morreu and _vivos_time(
+                                            sala, info["time"]) == 0:
+                                        await _round_acabou(
+                                            sala, eu["arena_time"])
+                                    break
+                else:
+                    await _sair_arena(ws, eu, avisar=False)
+                    if tipo == "arena_criar":
+                        nome = str(m.get("nome", "")).strip()[:28] or "Arena Bela City"
+                        try:
+                            modo = max(1, min(5, int(m.get("modo", 1))))
+                            tempo = int(m.get("tempo", 5))
+                            partidas = int(m.get("partidas", 5))
+                        except (TypeError, ValueError):
+                            modo, tempo, partidas = 1, 5, 5
+                        if tempo not in (2, 3, 5, 10):
+                            tempo = 5
+                        if partidas not in (5, 8, 10):
+                            partidas = 5
+                        arma = str(m.get("arma", "ak47"))
+                        if arma not in ARMAS_ARENA:
+                            arma = "ak47"
+                        sid = _proxima_sala[0]
+                        _proxima_sala[0] += 1
+                        sala = {"id": sid, "nome": nome, "modo": modo,
+                                "tempo": tempo, "partidas": partidas,
+                                "arma": arma,
+                                "senha": str(m.get("senha", ""))[:24],
+                                "membros": {}, "placar_a": 0, "placar_b": 0,
+                                "estado": "aguardando", "round": 1,
+                                "contagem_fim": 0,
+                                "fim": time.time() + tempo * 60}
+                        salas_arena[sid] = sala
+                        time_jogador, slot = "A", 0
+                    else:
+                        try:
+                            sid = int(m.get("sala", 0))
+                        except (TypeError, ValueError):
+                            sid = 0
+                        sala = salas_arena.get(sid)
+                        erro = None
+                        if sala is None:
+                            erro = "Essa sala não existe mais."
+                        elif sala["senha"] and str(m.get("senha", "")) != sala["senha"]:
+                            erro = "Senha errada."
+                        elif len(sala["membros"]) >= sala["modo"] * 2:
+                            erro = "Sala cheia."
+                        if erro:
+                            await ws.send(json.dumps(
+                                {"tipo": "arena_erro", "msg": erro}))
+                            await _mandar_salas(ws)
+                            sala = None
+                        else:
+                            na = sum(1 for i in sala["membros"].values()
+                                     if i["time"] == "A")
+                            nb = len(sala["membros"]) - na
+                            time_jogador = "A" if na <= nb else "B"
+                            slot = na if time_jogador == "A" else nb
+                    if sala is not None:
+                        sala["membros"][ws] = {"time": time_jogador,
+                                               "slot": slot, "vivo": True}
+                        eu["arena_id"] = sala["id"]
+                        eu["arena_time"] = time_jogador
+                        eu["arena_hp"] = 100
+                        await ws.send(json.dumps({
+                            "tipo": "arena_entrou", "sala": _sala_publica(sala),
+                            "time": time_jogador, "slot": slot,
+                            "estado": sala.get("estado", "jogando"),
+                            "round": sala.get("round", 1),
+                            "contagem": max(0, int(sala.get(
+                                "contagem_fim", 0) - time.time())),
+                            "membros": [
+                                {"id": jogadores[w]["id"],
+                                 "time": i["time"], "slot": i["slot"],
+                                 "vivo": i.get("vivo", True)}
+                                for w, i in sala["membros"].items()
+                                if w in jogadores],
+                            "restante": max(0, int(sala["fim"] - time.time()))}))
+                        for outro in list(sala["membros"]):
+                            if outro is not ws:
+                                try:
+                                    await outro.send(json.dumps({
+                                        "tipo": "arena_jogador", "id": eu["id"],
+                                        "time": time_jogador, "slot": slot}))
+                                except Exception:
+                                    pass
+                        await _mandar_salas()
+                        # Criador espera CONGELADO na arena ate o
+                        # oponente/equipes entrarem (sala cheia):
+                        # ai contagem de 10 s e libera o round 1.
+                        if sala.get("estado") == "aguardando" and len(
+                                sala["membros"]) >= sala["modo"] * 2:
+                            sala["estado"] = "contagem"
+                            sala["contagem_fim"] = time.time() + 10
+                            await _avisar_sala(sala, {
+                                "tipo": "arena_round",
+                                "round": sala["round"],
+                                "vencedor_round": "",
+                                "placar_a": sala["placar_a"],
+                                "placar_b": sala["placar_b"],
+                                "contagem": 10})
+                            asyncio.create_task(_liberar_round(
+                                sala["id"], sala["round"]))
             elif tipo == "voz":
                 # VOIP push-to-talk: valida tamanho/formato e taxa,
                 # repassa so pra perto. Audio nunca e gravado.
@@ -551,6 +825,7 @@ async def atender(ws, *_args):
         pass
     finally:
         if eu is not None:
+            await _sair_arena(ws, eu)
             jogadores.pop(ws, None)
             print(f"[-] {eu['usuario']} saiu ({len(jogadores)} online)", flush=True)
             await espalhar({"tipo": "saiu", "id": eu["id"]})
