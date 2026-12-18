@@ -291,6 +291,12 @@ jogadores = {}  # websocket -> {"id": int, "usuario": str, "visual": dict|None}
 salas_arena = {}
 _proxima_sala = [1]
 ARMAS_ARENA = {"ak47", "ak_dourada", "g36c"}
+CLIPES_ROLL = {"roll_fwd", "roll_fwd_r", "roll_r", "roll_back_r",
+               "roll_back", "roll_back_l", "roll_l", "roll_fwd_l"}
+CLIPES_MURRO = {"punch", "punch_heavy"}
+CLIPES_VIRADA = {"idle_turn_l_-90", "idle_turn_r_90",
+                 "idle_turn_l_-180", "idle_turn_r_180"}
+ACOES = {"tiro", "rolar", "murro", "recarregar", "virada", "pular"}
 
 
 def _sala_publica(sala):
@@ -652,6 +658,22 @@ async def atender(ws, *_args):
                     msg["arena_arma"] = arma_arena if (
                         eu.get("arena_id") and arma_arena in ARMAS_ARENA) else ""
                     msg["celular"] = bool(m.get("celular", False))
+                # Estado corpo/arma p/ outro ver igual: segurar/mirar/
+                # abaixado/pitch/strafe/rolar/murro/virada/atirando.
+                for chave_bool in ("mirando", "abaixado", "correndo",
+                                   "atirando", "recarregando", "chao",
+                                   "rolando", "murro", "morto", "nadando"):
+                    msg[chave_bool] = bool(m.get(chave_bool, False))
+                msg["pitch"] = max(-1.1, min(0.55, _num(m, "pitch", 2.0)))
+                msg["vyaw"] = _num(m, "vyaw", 4.0)
+                for chave_vel in ("vx", "vy", "vz"):
+                    msg[chave_vel] = _num(m, chave_vel, 60.0)
+                roll_clip = _texto_curto(m.get("roll_clip"), 24)
+                msg["roll_clip"] = roll_clip if roll_clip in CLIPES_ROLL else ""
+                punch_clip = _texto_curto(m.get("punch_clip"), 24)
+                msg["punch_clip"] = punch_clip if punch_clip in CLIPES_MURRO else ""
+                virada = _texto_curto(m.get("virada"), 32)
+                msg["virada"] = virada if virada in CLIPES_VIRADA else ""
                 await espalhar(msg, menos=ws)
             elif tipo in ("arena_listar", "arena_criar", "arena_entrar",
                           "arena_sair", "arena_tiro"):
@@ -797,6 +819,40 @@ async def atender(ws, *_args):
                                 "contagem": 10})
                             asyncio.create_task(_liberar_round(
                                 sala["id"], sala["round"]))
+            elif tipo == "acao":
+                # Tiro/murro/rolar/recarga/virada: repassa na hora
+                # pros outros verem tracer/flash/som/animacao.
+                acao = _texto_curto(m.get("acao"), 16)
+                if acao not in ACOES:
+                    continue
+                agora = time.time()
+                janela = [t for t in eu.get("acao_janela", []) if agora - t < 1.0]
+                if len(janela) >= 30:
+                    eu["acao_janela"] = janela
+                    continue
+                janela.append(agora)
+                eu["acao_janela"] = janela
+                msg = {"tipo": "acao", "id": eu["id"], "acao": acao}
+                if acao == "tiro":
+                    for chave in ("ix", "iy", "iz"):
+                        msg[chave] = _num(m, chave)
+                    for chave in ("nx", "ny", "nz"):
+                        msg[chave] = _num(m, chave, 2.0)
+                elif acao == "rolar":
+                    clipe = _texto_curto(m.get("clipe"), 24)
+                    msg["clipe"] = clipe if clipe in CLIPES_ROLL else "roll_fwd"
+                elif acao == "murro":
+                    clipe = _texto_curto(m.get("clipe"), 24)
+                    msg["clipe"] = clipe if clipe in CLIPES_MURRO else "punch"
+                elif acao == "pular":
+                    msg["correndo"] = bool(m.get("correndo", False))
+                elif acao == "virada":
+                    clipe = _texto_curto(m.get("clipe"), 32)
+                    if clipe not in CLIPES_VIRADA:
+                        continue
+                    msg["clipe"] = clipe
+                    msg["yaw"] = _num(m, "yaw", 4.0)
+                await espalhar(msg, menos=ws)
             elif tipo == "voz":
                 # VOIP push-to-talk: valida tamanho/formato e taxa,
                 # repassa so pra perto. Audio nunca e gravado.
