@@ -670,6 +670,7 @@ async def atender(ws, *_args):
                 msg["pitch"] = max(-1.1, min(0.55, _num(m, "pitch", 2.0)))
                 msg["vyaw"] = _num(m, "vyaw", 4.0)
                 msg["fase"] = max(0.0, min(1.0, _num(m, "fase", 1.0)))
+                msg["fase_armada"] = max(0.0, min(1.0, _num(m, "fase_armada", 1.0)))
                 # Seq do pos: cliente ignora pacote atrasado.
                 try:
                     msg["seq"] = max(0, int(m.get("seq", 0)))
