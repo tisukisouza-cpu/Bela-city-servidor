@@ -46,9 +46,12 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import threading
+import urllib.parse
+import urllib.request
 import time
 
 import websockets
@@ -297,6 +300,149 @@ CLIPES_MURRO = {"punch", "punch_heavy"}
 CLIPES_VIRADA = {"idle_turn_l_-90", "idle_turn_r_90",
                  "idle_turn_l_-180", "idle_turn_r_180"}
 ACOES = {"tiro", "rolar", "murro", "recarregar", "virada", "pular"}
+
+# Telao da praca (Amado 2026-12-19): um video por vez pra
+# cidade toda. So ID + titulo + horario de inicio viajam;
+# cada celular toca o mesmo ponto. Busca sem chave na pagina
+# publica do YouTube; se YOUTUBE_API_KEY existir no ambiente
+# do Railway, usa a API oficial (chave nunca no APK/chat).
+telao_atual = None  # {"video_id","titulo","inicio"}
+_telao_cache_busca = {}  # consulta -> (quando, itens)
+_RE_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _telao_publico():
+    if not telao_atual:
+        return None
+    # Filme longo: 4h de teto; depois considera parado.
+    if time.time() - telao_atual["inicio"] > 4 * 3600:
+        return None
+    return dict(telao_atual)
+
+
+def _duracao_iso8601(texto):
+    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", texto or "")
+    if not m:
+        return 0
+    h, mi, seg = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + seg
+
+
+def _buscar_youtube_sem_chave(consulta):
+    """Busca na pagina publica de resultados do YouTube
+    (ytInitialData), sem chave de API. Retorna itens ou []."""
+    params = urllib.parse.urlencode(
+        {"search_query": consulta, "hl": "pt-BR", "gl": "BR"})
+    req = urllib.request.Request(
+        "https://www.youtube.com/results?" + params,
+        headers={
+            "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) "
+                           "AppleWebKit/537.36 Chrome/120 Safari/537.36"),
+            "Accept-Language": "pt-BR,pt;q=0.9",
+            "Cookie": "CONSENT=YES+1"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        html = resp.read().decode("utf-8", "ignore")
+    m = re.search(r"var ytInitialData = (\{.*?\});</script>",
+                  html, re.S)
+    if not m:
+        return []
+    dados = json.loads(m.group(1))
+    itens, vistos = [], set()
+
+    def andar(o):
+        if len(itens) >= 10:
+            return
+        if isinstance(o, dict):
+            vr = o.get("videoRenderer")
+            if isinstance(vr, dict):
+                vid = vr.get("videoId", "")
+                if _RE_VIDEO_ID.match(vid or "") and vid not in vistos:
+                    vistos.add(vid)
+                    titulo = "".join(
+                        r.get("text", "") for r in
+                        (vr.get("title") or {}).get("runs", []))
+                    canal = "".join(
+                        r.get("text", "") for r in
+                        (vr.get("ownerText") or {}).get("runs", []))
+                    dur_txt = (vr.get("lengthText") or {}).get(
+                        "simpleText", "")
+                    seg = 0
+                    for parte in str(dur_txt).split(":"):
+                        if parte.isdigit():
+                            seg = seg * 60 + int(parte)
+                    itens.append({"id": vid,
+                                  "titulo": titulo[:120] or "Video",
+                                  "canal": canal[:60],
+                                  "duracao": seg})
+            for v in o.values():
+                andar(v)
+        elif isinstance(o, list):
+            for v in o:
+                andar(v)
+
+    andar(dados)
+    return itens
+
+
+def _buscar_youtube(consulta):
+    """Retorna (itens, erro). Roda em thread (urllib sincrono).
+    Sem chave: busca na pagina publica do YouTube. Com
+    YOUTUBE_API_KEY no ambiente, usa a API oficial."""
+    cache = _telao_cache_busca.get(consulta.lower())
+    if cache and time.time() - cache[0] < 600:
+        return cache[1], None
+    chave = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    try:
+        if not chave:
+            itens = _buscar_youtube_sem_chave(consulta)
+            if not itens:
+                return None, "Nao achei nada. Tenta outro nome."
+            _telao_cache_busca[consulta.lower()] = (time.time(), itens)
+            return itens, None
+        params = urllib.parse.urlencode({
+            "part": "snippet", "type": "video", "maxResults": 10,
+            "q": consulta, "key": chave, "safeSearch": "moderate",
+            "videoEmbeddable": "true", "relevanceLanguage": "pt"})
+        url = "https://www.googleapis.com/youtube/v3/search?" + params
+        with urllib.request.urlopen(url, timeout=12) as resp:
+            dados = json.loads(resp.read().decode("utf-8"))
+        itens = []
+        ids = []
+        for item in dados.get("items", []):
+            vid = (item.get("id") or {}).get("videoId", "")
+            snip = item.get("snippet") or {}
+            if not _RE_VIDEO_ID.match(vid):
+                continue
+            ids.append(vid)
+            itens.append({"id": vid,
+                          "titulo": str(snip.get("title", "Video"))[:120],
+                          "canal": str(snip.get("channelTitle", ""))[:60],
+                          "duracao": 0})
+        if ids:
+            params2 = urllib.parse.urlencode({
+                "part": "contentDetails", "id": ",".join(ids),
+                "key": chave})
+            url2 = ("https://www.googleapis.com/youtube/v3/videos?"
+                    + params2)
+            with urllib.request.urlopen(url2, timeout=12) as resp:
+                detalhes = json.loads(resp.read().decode("utf-8"))
+            duracoes = {d.get("id"): _duracao_iso8601(
+                (d.get("contentDetails") or {}).get("duration", ""))
+                for d in detalhes.get("items", [])}
+            for item in itens:
+                item["duracao"] = duracoes.get(item["id"], 0)
+    except Exception:
+        # API oficial falhou: tenta a busca sem chave.
+        try:
+            itens = _buscar_youtube_sem_chave(consulta)
+            if itens:
+                _telao_cache_busca[consulta.lower()] = (time.time(), itens)
+                return itens, None
+        except Exception:
+            pass
+        return None, "Nao consegui procurar agora. Tenta de novo."
+    _telao_cache_busca[consulta.lower()] = (time.time(), itens)
+    return itens, None
 
 
 def _sala_publica(sala):
@@ -564,6 +710,7 @@ async def espalhar(msg: dict, menos=None):
 
 
 async def atender(ws, *_args):
+    global telao_atual
     eu = None
     try:
         async for bruto in ws:
@@ -611,6 +758,9 @@ async def atender(ws, *_args):
                     # Roupa salva na conta: o cliente aplica ao entrar
                     # (vale reabrindo o jogo e em outro celular).
                     resposta["visual"] = visual_conta
+                telao = _telao_publico()
+                if telao:
+                    resposta["telao"] = telao
                 await ws.send(json.dumps(resposta))
                 # Quem entra ve a roupa de quem ja estava online.
                 for outro_ws, outro in list(jogadores.items()):
@@ -665,7 +815,7 @@ async def atender(ws, *_args):
                 # abaixado/pitch/strafe/rolar/murro/virada/atirando.
                 for chave_bool in ("mirando", "abaixado", "correndo",
                                    "atirando", "recarregando", "chao",
-                                   "rolando", "murro", "morto", "nadando"):
+                                   "rolando", "murro", "morto", "nadando", "voando"):
                     msg[chave_bool] = bool(m.get(chave_bool, False))
                 msg["pitch"] = max(-1.1, min(0.55, _num(m, "pitch", 2.0)))
                 msg["vyaw"] = _num(m, "vyaw", 4.0)
@@ -868,6 +1018,46 @@ async def atender(ws, *_args):
                     msg["clipe"] = clipe
                     msg["yaw"] = _num(m, "yaw", 4.0)
                 await espalhar(msg, menos=ws)
+            elif tipo == "telao_busca":
+                consulta = str(m.get("q", "")).strip()[:120]
+                if not consulta:
+                    continue
+                agora = time.time()
+                janela = [t for t in eu.get("telao_busca_janela", [])
+                          if agora - t < 60.0]
+                if len(janela) >= 10:
+                    await ws.send(json.dumps({
+                        "tipo": "telao_erro",
+                        "msg": "Muita busca seguida. Espera um pouquinho."}))
+                    continue
+                janela.append(agora)
+                eu["telao_busca_janela"] = janela
+                itens, erro = await asyncio.to_thread(
+                    _buscar_youtube, consulta)
+                if erro:
+                    await ws.send(json.dumps(
+                        {"tipo": "telao_erro", "msg": erro}))
+                else:
+                    await ws.send(json.dumps(
+                        {"tipo": "telao_resultados", "itens": itens}))
+            elif tipo == "telao_tocar":
+                video_id = str(m.get("video_id", ""))
+                if not _RE_VIDEO_ID.match(video_id):
+                    continue
+                agora = time.time()
+                if agora - eu.get("telao_tocar_ultimo", 0) < 3.0:
+                    continue
+                eu["telao_tocar_ultimo"] = agora
+                titulo = str(m.get("titulo", "Video")).strip()[:120] or "Video"
+                telao_atual = {"video_id": video_id, "titulo": titulo,
+                               "inicio": agora}
+                await espalhar({"tipo": "telao_tocar", **telao_atual})
+            elif tipo == "telao_parar":
+                if telao_atual is not None:
+                    telao_atual = None
+                    await espalhar({"tipo": "telao_tocar",
+                                    "video_id": "", "titulo": "",
+                                    "inicio": time.time()})
             elif tipo == "voz":
                 # VOIP push-to-talk: valida tamanho/formato e taxa,
                 # repassa so pra perto. Audio nunca e gravado.
