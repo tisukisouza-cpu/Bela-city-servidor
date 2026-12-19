@@ -669,6 +669,12 @@ async def atender(ws, *_args):
                     msg[chave_bool] = bool(m.get(chave_bool, False))
                 msg["pitch"] = max(-1.1, min(0.55, _num(m, "pitch", 2.0)))
                 msg["vyaw"] = _num(m, "vyaw", 4.0)
+                msg["fase"] = max(0.0, min(1.0, _num(m, "fase", 1.0)))
+                # Seq do pos: cliente ignora pacote atrasado.
+                try:
+                    msg["seq"] = max(0, int(m.get("seq", 0)))
+                except (TypeError, ValueError):
+                    msg["seq"] = 0
                 for chave_vel in ("vx", "vy", "vz"):
                     msg[chave_vel] = _num(m, chave_vel, 60.0)
                 roll_clip = _texto_curto(m.get("roll_clip"), 24)
@@ -839,8 +845,11 @@ async def atender(ws, *_args):
                 eu["acao_janela"] = janela
                 msg = {"tipo": "acao", "id": eu["id"], "acao": acao}
                 if acao == "tiro":
-                    for chave in ("ix", "iy", "iz"):
-                        msg[chave] = _num(m, chave)
+                    # hit_pos (ix/iy/iz) + muzzle_pos (mx/my/mz):
+                    # tracer exato no outro, sem pose do boneco.
+                    for chave in ("ix", "iy", "iz", "mx", "my", "mz"):
+                        if chave in m:
+                            msg[chave] = _num(m, chave)
                     for chave in ("nx", "ny", "nz"):
                         msg[chave] = _num(m, chave, 2.0)
                 elif acao == "rolar":
