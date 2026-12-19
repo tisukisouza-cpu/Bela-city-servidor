@@ -707,6 +707,8 @@ async def atender(ws, *_args):
                                         outro["arena_hp"] = 0
                                         info["vivo"] = False
                                     aviso = {"tipo": "arena_dano",
+                                             "atirador": eu["id"],
+                                             "dano": 100 if headshot else 10,
                                              "alvo": alvo_id,
                                              "hp": outro["arena_hp"],
                                              "morreu": morreu,
