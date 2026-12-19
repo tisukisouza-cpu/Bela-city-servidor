@@ -658,6 +658,9 @@ async def atender(ws, *_args):
                     msg["arena_arma"] = arma_arena if (
                         eu.get("arena_id") and arma_arena in ARMAS_ARENA) else ""
                     msg["celular"] = bool(m.get("celular", False))
+                    # Arma equipada fora da arena (/teste): o outro ve.
+                    arma = _texto_curto(m.get("arma"), 24)
+                    msg["arma"] = arma if arma in ARMAS_ARENA else ""
                 # Estado corpo/arma p/ outro ver igual: segurar/mirar/
                 # abaixado/pitch/strafe/rolar/murro/virada/atirando.
                 for chave_bool in ("mirando", "abaixado", "correndo",
