@@ -749,10 +749,16 @@ async def atender(ws, *_args):
                     # Roupa salva na conta: o cliente aplica ao entrar
                     # (vale reabrindo o jogo e em outro celular).
                     resposta["visual"] = visual_conta
-                # Telao entra DESLIGADO (Amado 2026-12-19
-                # 22:03): nao mandar o video que ja estava
-                # passando no login. So liga quando alguem
-                # coloca um video novo (telao_tocar espalha).
+                # Telao ligado pra quem entra (Amado
+                # 2026-12-20 18:40: "eu entrei no jogo e
+                # alguem ligou o telao, o telao ja tem que
+                # ta ligado pra mim tambem"): se ja tem
+                # video tocando, o login leva o telao atual
+                # com o horario de inicio (cliente entra no
+                # ponto certo). Parado/ninguem colocou nada:
+                # sem campo, entra desligado.
+                if telao_atual is not None:
+                    resposta["telao"] = telao_atual
                 await ws.send(json.dumps(resposta))
                 # Quem entra ve a roupa de quem ja estava online.
                 for outro_ws, outro in list(jogadores.items()):
