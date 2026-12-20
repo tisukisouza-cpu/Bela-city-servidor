@@ -311,15 +311,6 @@ _telao_cache_busca = {}  # consulta -> (quando, itens)
 _RE_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
-def _telao_publico():
-    if not telao_atual:
-        return None
-    # Filme longo: 4h de teto; depois considera parado.
-    if time.time() - telao_atual["inicio"] > 4 * 3600:
-        return None
-    return dict(telao_atual)
-
-
 def _duracao_iso8601(texto):
     m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", texto or "")
     if not m:
@@ -758,9 +749,10 @@ async def atender(ws, *_args):
                     # Roupa salva na conta: o cliente aplica ao entrar
                     # (vale reabrindo o jogo e em outro celular).
                     resposta["visual"] = visual_conta
-                telao = _telao_publico()
-                if telao:
-                    resposta["telao"] = telao
+                # Telao entra DESLIGADO (Amado 2026-12-19
+                # 22:03): nao mandar o video que ja estava
+                # passando no login. So liga quando alguem
+                # coloca um video novo (telao_tocar espalha).
                 await ws.send(json.dumps(resposta))
                 # Quem entra ve a roupa de quem ja estava online.
                 for outro_ws, outro in list(jogadores.items()):
@@ -821,6 +813,8 @@ async def atender(ws, *_args):
                 msg["vyaw"] = _num(m, "vyaw", 4.0)
                 msg["fase"] = max(0.0, min(1.0, _num(m, "fase", 1.0)))
                 msg["fase_armada"] = max(0.0, min(1.0, _num(m, "fase_armada", 1.0)))
+                danca = _texto_curto(m.get("danca"), 24)
+                msg["danca"] = danca if danca.startswith("danca_") else ""
                 # Seq do pos: cliente ignora pacote atrasado.
                 try:
                     msg["seq"] = max(0, int(m.get("seq", 0)))
@@ -1088,6 +1082,10 @@ async def atender(ws, *_args):
         if eu is not None:
             await _sair_arena(ws, eu)
             jogadores.pop(ws, None)
+            if not jogadores:
+                # Todo mundo saiu: telao desliga de vez, nao
+                # fica video velho esperando o proximo entrar.
+                telao_atual = None
             print(f"[-] {eu['usuario']} saiu ({len(jogadores)} online)", flush=True)
             await espalhar({"tipo": "saiu", "id": eu["id"]})
 
