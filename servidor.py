@@ -1053,11 +1053,15 @@ async def atender(ws, *_args):
                                "inicio": agora}
                 await espalhar({"tipo": "telao_tocar", **telao_atual})
             elif tipo == "telao_parar":
-                if telao_atual is not None:
-                    telao_atual = None
-                    await espalhar({"tipo": "telao_tocar",
-                                    "video_id": "", "titulo": "",
-                                    "inicio": time.time()})
+                # SEMPRE espalha o parar, mesmo se o servidor
+                # ja achava que estava parado (reiniciou e
+                # perdeu o estado): quem ainda esta tocando
+                # localmente precisa receber o parar, senao
+                # fica tocando pra sempre (2026-12-20 22:49).
+                telao_atual = None
+                await espalhar({"tipo": "telao_tocar",
+                                "video_id": "", "titulo": "",
+                                "inicio": time.time()})
             elif tipo == "voz":
                 # VOIP push-to-talk: valida tamanho/formato e taxa,
                 # repassa so pra perto. Audio nunca e gravado.
