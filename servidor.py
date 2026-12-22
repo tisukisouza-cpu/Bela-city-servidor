@@ -8,7 +8,11 @@
   * Se DATABASE_URL existir mas estiver quebrada, o servidor PARA com erro
     em vez de cair calado pro SQLite efêmero e perder as contas depois.
 - Chat: repassa SÓ o texto, sem nome (regra do Amado).
-- Posição: repassa posição/rotação de cada jogador pros outros.
+- Posição: Interest Management (Amado 2026-12-22): pos/acao/visual
+  so vao pra quem esta perto (entra a 300 m, sai a 350 m, grade
+  espacial); quem sai do raio recebe "saiu" (cliente antigo ja
+  apaga o boneco) e quem volta recebe visual + ultima pos de novo.
+  Arena: so membros da mesma sala se veem. Chat/telao globais.
 - Porta: variável PORT (Render injeta a dele; padrão local 7777), host 0.0.0.0.
 - Health HTTP simples na mesma porta: GET /health (e /healthz) -> {"ok": true}.
 Protocolo: JSON por mensagem WebSocket.
@@ -75,6 +79,18 @@ VOZ_ALCANCE_M = 40.0
 VOZ_MAX_BASE64 = 1024
 VOZ_TAXA_POR_SEG = 30.0
 VOZ_RAJADA = 45.0
+
+# Interest Management: so quem esta perto recebe pos/acao/visual.
+# Entra no raio a 300 m (construcao desenha a 250 m), sai a 350 m
+# (histerese: borda nao pisca o boneco). Grade espacial de 350 m:
+# candidato e so vizinho de celula, nunca varre os 500 por pos.
+INTERESSE_ENTRA_M = float(os.environ.get("INTERESSE_ENTRA_M", "300"))
+INTERESSE_SAI_M = float(os.environ.get("INTERESSE_SAI_M", "350"))
+INTERESSE_CELULA_M = INTERESSE_SAI_M
+# Longe (>80 m) o boneco e minusculo: pos a ~2,5/s basta e corta
+# 3/4 do trafego de quem so esta no mesmo bairro. Perto/arena: total.
+INTERESSE_LONGE_M = 80.0
+INTERESSE_LONGE_INTERVALO_S = 0.4
 
 
 def hash_senha(senha: str, sal: str) -> str:
@@ -290,6 +306,7 @@ class BancoContas:
 
 banco = BancoContas()
 jogadores = {}  # websocket -> {"id": int, "usuario": str, "visual": dict|None}
+grade = {}  # (celula_x, celula_z) -> set de websocket (Interest Mgmt)
 # Arena PvP: salas em memoria (somem se o servidor reiniciar).
 salas_arena = {}
 _proxima_sala = [1]
@@ -645,6 +662,194 @@ def processar_http(conexao_ou_caminho, requisicao_ou_headers=None):
     return None
 
 
+def _celula_de(pos):
+    return (int(pos[0] // INTERESSE_CELULA_M),
+            int(pos[2] // INTERESSE_CELULA_M))
+
+
+def _grade_mover(ws, eu, pos):
+    nova = _celula_de(pos)
+    velha = eu.get("celula")
+    if velha == nova:
+        return
+    if velha is not None and velha in grade:
+        grade[velha].discard(ws)
+        if not grade[velha]:
+            grade.pop(velha, None)
+    eu["celula"] = nova
+    grade.setdefault(nova, set()).add(ws)
+
+
+def _grade_remover(ws, eu):
+    velha = eu.get("celula")
+    if velha is not None and velha in grade:
+        grade[velha].discard(ws)
+        if not grade[velha]:
+            grade.pop(velha, None)
+    eu["celula"] = None
+
+
+def _candidatos(pos):
+    cx, cz = _celula_de(pos)
+    achados = set()
+    for dx in (-1, 0, 1):
+        for dz in (-1, 0, 1):
+            achados |= grade.get((cx + dx, cz + dz), set())
+    return achados
+
+
+def _no_interesse(quem_ve, alvo, ja_via):
+    """Alvo entra/sai do raio de quem ve. Arena isola: membro so
+    ve a propria sala, cidade nao ve arena (nem o contrario)."""
+    arena_ve = quem_ve.get("arena_id")
+    arena_alvo = alvo.get("arena_id")
+    if arena_ve or arena_alvo:
+        return bool(arena_ve) and arena_ve == arena_alvo
+    pos_ve, pos_alvo = quem_ve.get("pos"), alvo.get("pos")
+    if pos_ve is None or pos_alvo is None:
+        return False
+    limite = INTERESSE_SAI_M if ja_via else INTERESSE_ENTRA_M
+    dx = pos_ve[0] - pos_alvo[0]
+    dz = pos_ve[2] - pos_alvo[2]
+    return dx * dx + dz * dz <= limite * limite
+
+
+def _enfileirar(ve_ws, item):
+    """Fila de envio por conexao (escritor unico): handler nunca
+    espera rede de ninguem. item = texto, ou ("pos", id, texto)
+    que COALESCENCIA: pos atrasado na fila e substituido pelo
+    novo (atraso nao acumula, boneco nao anda no passado), ou
+    ("saiu", id, texto) que apaga pos pendente daquele id."""
+    ve = jogadores.get(ve_ws)
+    if ve is None or ve.get("fila") is None:
+        return
+    if isinstance(item, tuple):
+        tipo_item, id_item, texto = item
+        if tipo_item == "pos":
+            if id_item in ve["pos_fila"]:
+                ve["pos_fila"][id_item] = texto
+                return
+            ve["pos_fila"][id_item] = texto
+            ve["fila"].put_nowait(("pos", id_item))
+            return
+        ve["pos_fila"].pop(id_item, None)
+        ve["fila"].put_nowait(("msg", texto))
+        return
+    if ve["fila"].qsize() < 1000:
+        ve["fila"].put_nowait(("msg", item))
+
+
+async def _escritor(ws, eu):
+    try:
+        while True:
+            tipo_item, dado = await eu["fila"].get()
+            itens = [(tipo_item, dado)]
+            # Drena o que ja esta na fila: pos vira UM pacote
+            # "pos_lote" (cliente novo, flag no login) em vez de
+            # dezenas de pacotes WebSocket por segundo. Cliente
+            # antigo recebe um por um, como sempre.
+            while len(itens) < 64:
+                try:
+                    itens.append(eu["fila"].get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            pos_textos = []
+            for tipo_i, dado_i in itens:
+                if tipo_i == "pos":
+                    texto = eu["pos_fila"].pop(dado_i, None)
+                    if texto is not None:
+                        pos_textos.append(texto)
+                else:
+                    if pos_textos:
+                        await _mandar_pos_textos(ws, eu, pos_textos)
+                        pos_textos = []
+                    await ws.send(dado_i)
+            if pos_textos:
+                await _mandar_pos_textos(ws, eu, pos_textos)
+    except Exception:
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+async def _mandar_pos_textos(ws, eu, textos):
+    if eu.get("lote") and len(textos) > 1:
+        await ws.send('{"tipo":"pos_lote","itens":['
+                      + ",".join(textos) + "]}")
+    else:
+        for texto in textos:
+            await ws.send(texto)
+
+
+async def _enviar_grupos(grupos):
+    """grupos: ws -> [itens na ordem] (ver _enfileirar)."""
+    for ve_ws, itens in grupos.items():
+        for item in itens:
+            _enfileirar(ve_ws, item)
+
+
+async def _atualizar_interesse(ws, eu):
+    """Recalcula quem eu vejo e quem me ve depois que eu me movi.
+    Entrou no raio: visual + ultima pos. Saiu: "saiu" (cliente
+    apaga o boneco; volta depois recria com visual novo)."""
+    if eu.get("pos") is None:
+        return
+    candidatos = _candidatos(eu["pos"]) | eu["perto"] | eu["visto_por"]
+    grupos = {}
+    for outro_ws in list(candidatos):
+        if outro_ws is ws:
+            continue
+        outro = jogadores.get(outro_ws)
+        if outro is None:
+            continue
+        for ve_ws, ve, alvo_ws, alvo in ((ws, eu, outro_ws, outro),
+                                         (outro_ws, outro, ws, eu)):
+            ja_via = alvo_ws in ve["perto"]
+            agora = _no_interesse(ve, alvo, ja_via)
+            if agora and not ja_via:
+                ve["perto"].add(alvo_ws)
+                alvo["visto_por"].add(ve_ws)
+                textos = grupos.setdefault(ve_ws, [])
+                if alvo.get("visual"):
+                    textos.append(json.dumps({
+                        "tipo": "visual", "id": alvo["id"],
+                        "aparencia": alvo["visual"]}))
+                if alvo.get("ultimo_pos_msg"):
+                    textos.append(("pos", alvo["id"],
+                                   json.dumps(alvo["ultimo_pos_msg"])))
+            elif ja_via and not agora:
+                ve["perto"].discard(alvo_ws)
+                alvo["visto_por"].discard(ve_ws)
+                grupos.setdefault(ve_ws, []).append(
+                    ("saiu", alvo["id"], json.dumps(
+                        {"tipo": "saiu", "id": alvo["id"]})))
+    await _enviar_grupos(grupos)
+
+
+async def _mandar_interesse(msg, eu, pos_id=None):
+    """pos/acao/visual: so pra quem me ve (perto / mesma arena).
+    pos pra quem esta longe (>80 m, fora de arena) vai a ~2,5/s."""
+    if not eu["visto_por"]:
+        return
+    texto = json.dumps(msg)
+    agora = time.monotonic()
+    for ve_ws in list(eu["visto_por"]):
+        if pos_id is not None and not eu.get("arena_id"):
+            ve = jogadores.get(ve_ws)
+            if ve is None or ve.get("pos") is None or eu.get("pos") is None:
+                continue
+            dx = ve["pos"][0] - eu["pos"][0]
+            dz = ve["pos"][2] - eu["pos"][2]
+            if dx * dx + dz * dz > INTERESSE_LONGE_M ** 2:
+                ultimo = eu["ultimo_envio_pos"].get(ve_ws, 0.0)
+                if agora - ultimo < INTERESSE_LONGE_INTERVALO_S:
+                    continue
+                eu["ultimo_envio_pos"][ve_ws] = agora
+        _enfileirar(ve_ws, ("pos", pos_id, texto) if pos_id is not None
+                    else texto)
+
+
 async def espalhar_perto(msg: dict, origem_ws, origem_pos):
     """Repassa so pra quem esta perto de quem fala (VOIP).
 
@@ -655,8 +860,9 @@ async def espalhar_perto(msg: dict, origem_ws, origem_pos):
         return
     texto = json.dumps(msg)
     mortos = []
-    for ws, j in list(jogadores.items()):
-        if ws is origem_ws:
+    for ws in list(_candidatos(origem_pos)):
+        j = jogadores.get(ws)
+        if j is None or ws is origem_ws:
             continue
         pos = j.get("pos")
         if pos is None:
@@ -664,12 +870,8 @@ async def espalhar_perto(msg: dict, origem_ws, origem_pos):
         dist = math.dist(origem_pos, pos)
         if dist > VOZ_ALCANCE_M:
             continue
-        try:
-            await ws.send(texto)
-        except Exception:
-            mortos.append(ws)
-    for ws in mortos:
-        jogadores.pop(ws, None)
+        _enfileirar(ws, texto)
+    _ = mortos
 
 
 def _voz_permitida(eu) -> bool:
@@ -687,17 +889,11 @@ def _voz_permitida(eu) -> bool:
 
 
 async def espalhar(msg: dict, menos=None):
+    # Global (chat/telao/salas): pela fila de cada conexao.
     texto = json.dumps(msg)
-    mortos = []
     for ws in list(jogadores):
-        if ws is menos:
-            continue
-        try:
-            await ws.send(texto)
-        except Exception:
-            mortos.append(ws)
-    for ws in mortos:
-        jogadores.pop(ws, None)
+        if ws is not menos:
+            _enfileirar(ws, texto)
 
 
 async def atender(ws, *_args):
@@ -741,8 +937,16 @@ async def atender(ws, *_args):
                 eu = {"id": uid, "usuario": usuario, "visual": visual_conta,
                       "pos": None, "voz_tokens": VOZ_RAJADA,
                       "voz_ultimo": time.monotonic(), "arena_id": None,
-                      "arena_time": "", "arena_hp": 100}
+                      "arena_time": "", "arena_hp": 100,
+                      "perto": set(), "visto_por": set(),
+                      "celula": None, "ultimo_pos_msg": None,
+                      "fila": asyncio.Queue(), "pos_fila": {},
+                      "ultimo_envio_pos": {},
+                      "interesse_pos": None, "interesse_t": 0.0,
+                      "interesse_arena": None,
+                      "lote": bool(m.get("lote"))}
                 jogadores[ws] = eu
+                eu["tarefa_envio"] = asyncio.create_task(_escritor(ws, eu))
                 resposta = {"tipo": "login_ok", "id": uid,
                             "online": len(jogadores)}
                 if visual_conta:
@@ -760,13 +964,9 @@ async def atender(ws, *_args):
                 if telao_atual is not None:
                     resposta["telao"] = telao_atual
                 await ws.send(json.dumps(resposta))
-                # Quem entra ve a roupa de quem ja estava online.
-                for outro_ws, outro in list(jogadores.items()):
-                    if outro_ws is not ws and outro.get("visual"):
-                        await ws.send(json.dumps({
-                            "tipo": "visual", "id": outro["id"],
-                            "aparencia": outro["visual"],
-                        }))
+                # Visual de quem ja estava online NAO vai mais pra
+                # todo mundo no login (500 visuais de uma vez):
+                # chega quando o outro entrar no raio dele.
                 print(f"[+] {usuario} entrou ({len(jogadores)} online)", flush=True)
             elif tipo == "chat":
                 texto = str(m.get("texto", "")).strip()[:120]
@@ -777,10 +977,9 @@ async def atender(ws, *_args):
                 if visual:
                     eu["visual"] = visual
                     await asyncio.to_thread(banco.salvar_visual, eu["id"], visual)
-                    await espalhar(
-                        {"tipo": "visual", "id": eu["id"], "aparencia": visual},
-                        menos=ws,
-                    )
+                    await _mandar_interesse(
+                        {"tipo": "visual", "id": eu["id"],
+                         "aparencia": visual}, eu)
             elif tipo == "pos":
                 try:
                     msg = {"tipo": "pos", "id": eu["id"],
@@ -791,6 +990,7 @@ async def atender(ws, *_args):
                 # Ultima posicao conhecida: e ela que decide quem
                 # ouve a voz de quem (VOIP por proximidade).
                 eu["pos"] = (_num(m, "x"), _num(m, "y"), _num(m, "z"))
+                _grade_mover(ws, eu, eu["pos"])
                 # Extras do carro (cliente novo): modelo, se esta
                 # dirigindo, inclinacao, volante, velocidade e onde
                 # o carro ficou estacionado quando esta a pe.
@@ -806,6 +1006,10 @@ async def atender(ws, *_args):
                     msg["arena_arma"] = arma_arena if (
                         eu.get("arena_id") and arma_arena in ARMAS_ARENA) else ""
                     msg["celular"] = bool(m.get("celular", False))
+                    # Entrar/sair do carro: fase, porta e pose sentada.
+                    msg["carro_fase"] = max(0, min(3, int(m.get("carro_fase", 0) or 0)))
+                    msg["porta"] = max(0.0, min(1.0, _num(m, "porta", 1.0)))
+                    msg["carro_pose"] = max(0.0, min(1.0, _num(m, "carro_pose", 1.0)))
                     # Arma equipada fora da arena (/teste): o outro ve.
                     arma = _texto_curto(m.get("arma"), 24)
                     msg["arma"] = arma if arma in ARMAS_ARENA else ""
@@ -820,7 +1024,7 @@ async def atender(ws, *_args):
                 msg["fase"] = max(0.0, min(1.0, _num(m, "fase", 1.0)))
                 msg["fase_armada"] = max(0.0, min(1.0, _num(m, "fase_armada", 1.0)))
                 danca = _texto_curto(m.get("danca"), 24)
-                msg["danca"] = danca if danca.startswith("danca_") else ""
+                msg["danca"] = danca if (danca or "").startswith("danca_") else ""
                 # Seq do pos: cliente ignora pacote atrasado.
                 try:
                     msg["seq"] = max(0, int(m.get("seq", 0)))
@@ -828,13 +1032,32 @@ async def atender(ws, *_args):
                     msg["seq"] = 0
                 for chave_vel in ("vx", "vy", "vz"):
                     msg[chave_vel] = _num(m, chave_vel, 60.0)
+                # Tempo real entre pos do dono: receptor nao
+                # estica/comprime a velocidade com jitter.
+                msg["dtpos"] = max(0.001, min(0.25, _num(m, "dtpos", 0.25)))
                 roll_clip = _texto_curto(m.get("roll_clip"), 24)
                 msg["roll_clip"] = roll_clip if roll_clip in CLIPES_ROLL else ""
                 punch_clip = _texto_curto(m.get("punch_clip"), 24)
                 msg["punch_clip"] = punch_clip if punch_clip in CLIPES_MURRO else ""
                 virada = _texto_curto(m.get("virada"), 32)
                 msg["virada"] = virada if virada in CLIPES_VIRADA else ""
-                await espalhar(msg, menos=ws)
+                # Interest: recalcula o raio so ao andar 8 m,
+                # trocar de arena ou a cada 1 s (o outro andando
+                # recalcula o par pelo lado dele); manda este pos
+                # so pra quem me ve.
+                agora_i = time.monotonic()
+                ref = eu.get("interesse_pos")
+                if (ref is None or eu.get("interesse_arena")
+                        != eu.get("arena_id")
+                        or agora_i - eu.get("interesse_t", 0.0) >= 1.0
+                        or (eu["pos"][0] - ref[0]) ** 2
+                        + (eu["pos"][2] - ref[2]) ** 2 >= 64.0):
+                    await _atualizar_interesse(ws, eu)
+                    eu["interesse_pos"] = eu["pos"]
+                    eu["interesse_t"] = agora_i
+                    eu["interesse_arena"] = eu.get("arena_id")
+                eu["ultimo_pos_msg"] = msg
+                await _mandar_interesse(msg, eu, pos_id=eu["id"])
             elif tipo in ("arena_listar", "arena_criar", "arena_entrar",
                           "arena_sair", "arena_tiro"):
                 if tipo == "arena_listar":
@@ -854,9 +1077,21 @@ async def atender(ws, *_args):
                                 alvo_id = int(m.get("alvo", 0))
                             except (TypeError, ValueError):
                                 alvo_id = 0
+                            # Justica PvP (23:57): cadencia minima entre
+                            # danos do mesmo atirador (rajada G36 0,08 s;
+                            # abaixo disso e duplicado/atrasado) e alvo
+                            # dentro do alcance real da bala (120 m).
+                            agora_tiro = time.time()
+                            if agora_tiro - eu.get("arena_ultimo_tiro", 0.0) < 0.06:
+                                alvo_id = 0
+                            eu["arena_ultimo_tiro"] = agora_tiro
                             for outro_ws, info in list(sala["membros"].items()):
                                 outro = jogadores.get(outro_ws)
-                                if (outro and outro["id"] == alvo_id
+                                pos_eu = eu.get("pos")
+                                pos_outro = outro.get("pos") if outro else None
+                                longe = bool(pos_eu and pos_outro and
+                                    sum((a - b) ** 2 for a, b in zip(pos_eu, pos_outro)) > 130.0 ** 2)
+                                if (outro and outro["id"] == alvo_id and not longe
                                         and info["time"] != eu["arena_time"]
                                         and info.get("vivo", True)):
                                     headshot = bool(m.get("headshot"))
@@ -1017,7 +1252,7 @@ async def atender(ws, *_args):
                         continue
                     msg["clipe"] = clipe
                     msg["yaw"] = _num(m, "yaw", 4.0)
-                await espalhar(msg, menos=ws)
+                await _mandar_interesse(msg, eu)
             elif tipo == "telao_busca":
                 consulta = str(m.get("q", "")).strip()[:120]
                 if not consulta:
@@ -1091,13 +1326,32 @@ async def atender(ws, *_args):
     finally:
         if eu is not None:
             await _sair_arena(ws, eu)
+            _grade_remover(ws, eu)
             jogadores.pop(ws, None)
             if not jogadores:
                 # Todo mundo saiu: telao desliga de vez, nao
                 # fica video velho esperando o proximo entrar.
                 telao_atual = None
             print(f"[-] {eu['usuario']} saiu ({len(jogadores)} online)", flush=True)
-            await espalhar({"tipo": "saiu", "id": eu["id"]})
+            # "saiu" so pra quem me via (os outros nem tem meu
+            # boneco) e desfaz os elos de interesse dos dois lados.
+            texto_saiu = json.dumps({"tipo": "saiu", "id": eu["id"]})
+            await _enviar_grupos(
+                {v: [("saiu", eu["id"], texto_saiu)]
+                 for v in list(eu["visto_por"])})
+            tarefa = eu.get("tarefa_envio")
+            if tarefa is not None:
+                tarefa.cancel()
+            for v in list(eu["visto_por"]):
+                outro = jogadores.get(v)
+                if outro:
+                    outro["perto"].discard(ws)
+            for alvo_ws in list(eu["perto"]):
+                outro = jogadores.get(alvo_ws)
+                if outro:
+                    outro["visto_por"].discard(ws)
+            eu["perto"].clear()
+            eu["visto_por"].clear()
 
 
 async def main():
