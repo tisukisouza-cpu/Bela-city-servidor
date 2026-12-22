@@ -456,7 +456,8 @@ def _buscar_youtube(consulta):
 def _sala_publica(sala):
     return {"id": sala["id"], "nome": sala["nome"], "modo": sala["modo"],
             "tempo": sala["tempo"], "partidas": sala["partidas"],
-            "arma": sala["arma"], "tem_senha": bool(sala["senha"]),
+            "arma": sala["arma"], "mapa": sala.get("mapa", "arena1"),
+            "tem_senha": bool(sala["senha"]),
             "jogadores": len(sala["membros"]), "capacidade": sala["modo"] * 2,
             "placar_a": sala["placar_a"], "placar_b": sala["placar_b"]}
 
@@ -1135,11 +1136,17 @@ async def atender(ws, *_args):
                         arma = str(m.get("arma", "ak47"))
                         if arma not in ARMAS_ARENA:
                             arma = "ak47"
+                        # Mapa da arena (Amado 2026-12-22 19:20):
+                        # arena1 = a de sempre, arena2 = Porto.
+                        # Cliente velho nao manda: cai na arena1.
+                        mapa = str(m.get("mapa", "arena1"))
+                        if mapa not in ("arena1", "arena2"):
+                            mapa = "arena1"
                         sid = _proxima_sala[0]
                         _proxima_sala[0] += 1
                         sala = {"id": sid, "nome": nome, "modo": modo,
                                 "tempo": tempo, "partidas": partidas,
-                                "arma": arma,
+                                "arma": arma, "mapa": mapa,
                                 "senha": str(m.get("senha", ""))[:24],
                                 "membros": {}, "placar_a": 0, "placar_b": 0,
                                 "estado": "aguardando", "round": 1,
