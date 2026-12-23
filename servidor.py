@@ -97,6 +97,21 @@ def hash_senha(senha: str, sal: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", senha.encode(), bytes.fromhex(sal), 120_000).hex()
 
 
+# Dinheiro inicial na carteira de conta nova (e de conta antiga
+# na migracao): sem isso ninguem tem o que depositar no banco.
+# Um numero so pra ajustar a economia depois.
+DINHEIRO_INICIAL = 1000
+
+# Dinheiro SUJO do roubo da caixinha (Amado 2026-12-23
+# 12:35 + 13:04): vai pra mochila/inventario do jogador,
+# NUNCA pro banco nem pra carteira/mao. A cada roubo o
+# servidor sorteia um destes valores, com a mesma chance
+# pra cada um; cooldown tambem e do servidor (cliente so
+# avisa que terminou de pegar).
+VALORES_ROUBO_CAIXINHA = (200_000, 500_000, 1_000_000)
+COOLDOWN_ROUBO_CAIXINHA_S = 300
+
+
 class BancoContas:
     """Contas em Postgres (DATABASE_URL) ou SQLite local (fallback).
 
@@ -156,28 +171,146 @@ class BancoContas:
                         "CREATE TABLE IF NOT EXISTS contas ("
                         "id BIGSERIAL PRIMARY KEY, "
                         "usuario TEXT NOT NULL, sal TEXT NOT NULL, hash TEXT NOT NULL, "
-                        "visual TEXT)"
+                        "visual TEXT, "
+                        f"dinheiro BIGINT NOT NULL DEFAULT {DINHEIRO_INICIAL}, "
+                        "banco_saldo BIGINT NOT NULL DEFAULT 0, "
+                        "dinheiro_sujo BIGINT NOT NULL DEFAULT 0, "
+                        "roubo_caixinha_em BIGINT NOT NULL DEFAULT 0)"
                     )
                     # Banco antigo (sem a coluna): migra sem perder contas.
                     cur.execute(
                         "ALTER TABLE contas ADD COLUMN IF NOT EXISTS visual TEXT"
                     )
                     cur.execute(
+                        "ALTER TABLE contas ADD COLUMN IF NOT EXISTS "
+                        f"dinheiro BIGINT NOT NULL DEFAULT {DINHEIRO_INICIAL}"
+                    )
+                    cur.execute(
+                        "ALTER TABLE contas ADD COLUMN IF NOT EXISTS "
+                        "banco_saldo BIGINT NOT NULL DEFAULT 0"
+                    )
+                    cur.execute(
+                        "ALTER TABLE contas ADD COLUMN IF NOT EXISTS "
+                        "dinheiro_sujo BIGINT NOT NULL DEFAULT 0"
+                    )
+                    cur.execute(
+                        "ALTER TABLE contas ADD COLUMN IF NOT EXISTS "
+                        "roubo_caixinha_em BIGINT NOT NULL DEFAULT 0"
+                    )
+                    cur.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS contas_usuario_lower_idx "
                         "ON contas (lower(usuario))"
+                    )
+                    # Organizacoes (painel da faccao Franca,
+                    # Amado 2026-12-23 13:24): todas as opcoes
+                    # do tablet tem estado real salvo na conta/
+                    # organizacao e sincronizado pros membros.
+                    cur.execute(
+                        "CREATE TABLE IF NOT EXISTS organizacoes ("
+                        "nome TEXT PRIMARY KEY, tipo TEXT NOT NULL, "
+                        "saldo BIGINT NOT NULL DEFAULT 0, "
+                        "aviso_lideres TEXT NOT NULL DEFAULT '', "
+                        "anuncio TEXT NOT NULL DEFAULT '', "
+                        "frequencia INTEGER NOT NULL DEFAULT 101, "
+                        "uniforme TEXT NOT NULL DEFAULT 'vermelho', "
+                        "qg_x DOUBLE PRECISION NOT NULL DEFAULT -1448, "
+                        "qg_y DOUBLE PRECISION NOT NULL DEFAULT 12, "
+                        "qg_z DOUBLE PRECISION NOT NULL DEFAULT -552, "
+                        "craft_x DOUBLE PRECISION NOT NULL DEFAULT 700, "
+                        "craft_y DOUBLE PRECISION NOT NULL DEFAULT 12, "
+                        "craft_z DOUBLE PRECISION NOT NULL DEFAULT 800, "
+                        "farm_x DOUBLE PRECISION NOT NULL DEFAULT -672, "
+                        "farm_y DOUBLE PRECISION NOT NULL DEFAULT 12, "
+                        "farm_z DOUBLE PRECISION NOT NULL DEFAULT 1320, "
+                        "farm_pontos BIGINT NOT NULL DEFAULT 0, "
+                        "pontos BIGINT NOT NULL DEFAULT 0)"
+                    )
+                    cur.execute(
+                        "CREATE TABLE IF NOT EXISTS organizacao_membros ("
+                        "org_nome TEXT NOT NULL, conta_id BIGINT NOT NULL UNIQUE, "
+                        "cargo TEXT NOT NULL DEFAULT 'Membro', "
+                        "farm BIGINT NOT NULL DEFAULT 0, "
+                        "horas_seg BIGINT NOT NULL DEFAULT 0, "
+                        "farm_ultimo BIGINT NOT NULL DEFAULT 0, "
+                        "entrou_em BIGINT NOT NULL DEFAULT 0, "
+                        "PRIMARY KEY (org_nome, conta_id))"
+                    )
+                    cur.execute(
+                        "INSERT INTO organizacoes (nome, tipo, aviso_lideres, anuncio) "
+                        "VALUES ('França', 'faccao', "
+                        "'Respeitar a hierarquia e proteger o QG.', "
+                        "'Bem-vindo à França. Use o tablet para ver os avisos.') "
+                        "ON CONFLICT (nome) DO NOTHING"
                     )
             else:
                 self.conn.execute(
                     "CREATE TABLE IF NOT EXISTS contas ("
                     "id INTEGER PRIMARY KEY, "
                     "usuario TEXT NOT NULL UNIQUE COLLATE NOCASE, "
-                    "sal TEXT NOT NULL, hash TEXT NOT NULL, visual TEXT)"
+                    "sal TEXT NOT NULL, hash TEXT NOT NULL, visual TEXT, "
+                    f"dinheiro INTEGER NOT NULL DEFAULT {DINHEIRO_INICIAL}, "
+                    "banco_saldo INTEGER NOT NULL DEFAULT 0, "
+                    "dinheiro_sujo INTEGER NOT NULL DEFAULT 0, "
+                    "roubo_caixinha_em INTEGER NOT NULL DEFAULT 0)"
                 )
                 colunas = [linha[1] for linha in
                            self.conn.execute("PRAGMA table_info(contas)")]
                 if "visual" not in colunas:
                     self.conn.execute(
                         "ALTER TABLE contas ADD COLUMN visual TEXT")
+                if "dinheiro" not in colunas:
+                    self.conn.execute(
+                        "ALTER TABLE contas ADD COLUMN dinheiro "
+                        f"INTEGER NOT NULL DEFAULT {DINHEIRO_INICIAL}")
+                if "banco_saldo" not in colunas:
+                    self.conn.execute(
+                        "ALTER TABLE contas ADD COLUMN banco_saldo "
+                        "INTEGER NOT NULL DEFAULT 0")
+                if "dinheiro_sujo" not in colunas:
+                    self.conn.execute(
+                        "ALTER TABLE contas ADD COLUMN dinheiro_sujo "
+                        "INTEGER NOT NULL DEFAULT 0")
+                if "roubo_caixinha_em" not in colunas:
+                    self.conn.execute(
+                        "ALTER TABLE contas ADD COLUMN roubo_caixinha_em "
+                        "INTEGER NOT NULL DEFAULT 0")
+                self.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS organizacoes ("
+                    "nome TEXT PRIMARY KEY, tipo TEXT NOT NULL, "
+                    "saldo INTEGER NOT NULL DEFAULT 0, "
+                    "aviso_lideres TEXT NOT NULL DEFAULT '', "
+                    "anuncio TEXT NOT NULL DEFAULT '', "
+                    "frequencia INTEGER NOT NULL DEFAULT 101, "
+                    "uniforme TEXT NOT NULL DEFAULT 'vermelho', "
+                    "qg_x REAL NOT NULL DEFAULT -1448, "
+                    "qg_y REAL NOT NULL DEFAULT 12, "
+                    "qg_z REAL NOT NULL DEFAULT -552, "
+                    "craft_x REAL NOT NULL DEFAULT 700, "
+                    "craft_y REAL NOT NULL DEFAULT 12, "
+                    "craft_z REAL NOT NULL DEFAULT 800, "
+                    "farm_x REAL NOT NULL DEFAULT -672, "
+                    "farm_y REAL NOT NULL DEFAULT 12, "
+                    "farm_z REAL NOT NULL DEFAULT 1320, "
+                    "farm_pontos INTEGER NOT NULL DEFAULT 0, "
+                    "pontos INTEGER NOT NULL DEFAULT 0)"
+                )
+                self.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS organizacao_membros ("
+                    "org_nome TEXT NOT NULL, conta_id INTEGER NOT NULL UNIQUE, "
+                    "cargo TEXT NOT NULL DEFAULT 'Membro', "
+                    "farm INTEGER NOT NULL DEFAULT 0, "
+                    "horas_seg INTEGER NOT NULL DEFAULT 0, "
+                    "farm_ultimo INTEGER NOT NULL DEFAULT 0, "
+                    "entrou_em INTEGER NOT NULL DEFAULT 0, "
+                    "PRIMARY KEY (org_nome, conta_id))"
+                )
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO organizacoes "
+                    "(nome, tipo, aviso_lideres, anuncio) VALUES "
+                    "('França', 'faccao', "
+                    "'Respeitar a hierarquia e proteger o QG.', "
+                    "'Bem-vindo à França. Use o tablet para ver os avisos.')"
+                )
                 self.conn.commit()
 
     def _eh_unico(self, e) -> bool:
@@ -302,6 +435,484 @@ class BancoContas:
             self._rodar(op)
         except Exception as e:
             print(f"[banco] erro ao salvar visual: {type(e).__name__}: {e}", flush=True)
+
+    def buscar_dinheiro(self, uid):
+        """(carteira, saldo do banco) salvos na conta."""
+        def op():
+            if self.tipo == "postgres":
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT dinheiro, banco_saldo FROM contas "
+                        "WHERE id = %s", (uid,))
+                    return cur.fetchone()
+            return self.conn.execute(
+                "SELECT dinheiro, banco_saldo FROM contas "
+                "WHERE id = ?", (uid,)).fetchone()
+        try:
+            linha = self._rodar(op)
+        except Exception as e:
+            print(f"[banco] erro ao buscar dinheiro: {type(e).__name__}: {e}", flush=True)
+            return DINHEIRO_INICIAL, 0
+        if not linha:
+            return DINHEIRO_INICIAL, 0
+        return max(0, int(linha[0] or 0)), max(0, int(linha[1] or 0))
+
+    def mover_dinheiro(self, uid, valor, depositar):
+        """Depositar (carteira->banco) ou sacar (banco->carteira).
+
+        UPDATE atomico com a condicao de saldo: duas operacoes
+        ao mesmo tempo nao criam dinheiro. Devolve
+        (carteira, saldo, erro|None)."""
+        if depositar:
+            sql_pg = ("UPDATE contas SET dinheiro = dinheiro - %s, "
+                      "banco_saldo = banco_saldo + %s "
+                      "WHERE id = %s AND dinheiro >= %s "
+                      "RETURNING dinheiro, banco_saldo")
+            sql_lite = ("UPDATE contas SET dinheiro = dinheiro - ?, "
+                        "banco_saldo = banco_saldo + ? "
+                        "WHERE id = ? AND dinheiro >= ?")
+            falta = "Você não tem esse valor na carteira."
+        else:
+            sql_pg = ("UPDATE contas SET banco_saldo = banco_saldo - %s, "
+                      "dinheiro = dinheiro + %s "
+                      "WHERE id = %s AND banco_saldo >= %s "
+                      "RETURNING dinheiro, banco_saldo")
+            sql_lite = ("UPDATE contas SET banco_saldo = banco_saldo - ?, "
+                        "dinheiro = dinheiro + ? "
+                        "WHERE id = ? AND banco_saldo >= ?")
+            falta = "Você não tem esse valor no banco."
+        def op():
+            if self.tipo == "postgres":
+                with self.conn.cursor() as cur:
+                    cur.execute(sql_pg, (valor, valor, uid, valor))
+                    return cur.fetchone()
+            cur = self.conn.execute(sql_lite, (valor, valor, uid, valor))
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            return self.conn.execute(
+                "SELECT dinheiro, banco_saldo FROM contas WHERE id = ?",
+                (uid,)).fetchone()
+        try:
+            linha = self._rodar(op)
+        except Exception as e:
+            print(f"[banco] erro ao mover dinheiro: {type(e).__name__}: {e}", flush=True)
+            return None, None, "Banco indisponível agora, tenta de novo já já."
+        if not linha:
+            carteira, saldo = self.buscar_dinheiro(uid)
+            return carteira, saldo, falta
+        return max(0, int(linha[0])), max(0, int(linha[1])), None
+
+
+    def buscar_dinheiro_sujo(self, uid):
+        """Dinheiro sujo na mochila/inventario, salvo na conta."""
+        def op():
+            if self.tipo == "postgres":
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT dinheiro_sujo FROM contas "
+                        "WHERE id = %s", (uid,))
+                    return cur.fetchone()
+            return self.conn.execute(
+                "SELECT dinheiro_sujo FROM contas "
+                "WHERE id = ?", (uid,)).fetchone()
+        try:
+            linha = self._rodar(op)
+        except Exception as e:
+            print(f"[banco] erro ao buscar dinheiro sujo: {type(e).__name__}: {e}", flush=True)
+            return 0
+        if not linha:
+            return 0
+        return max(0, int(linha[0] or 0))
+
+    def creditar_roubo_caixinha(self, uid):
+        """Credita o dinheiro sujo do roubo na mochila.
+
+        UPDATE atomico com cooldown por conta: repetir o
+        aviso nao cria dinheiro. Carteira (dinheiro) e
+        banco (banco_saldo) nao sao tocados. Devolve
+        (total_sujo, valor_creditado, erro|None)."""
+        agora = int(time.time())
+        limite = agora - COOLDOWN_ROUBO_CAIXINHA_S
+        # Sorteio do servidor: 200 mil, 500 mil ou
+        # 1 milhao, mesma chance pra cada valor.
+        valor = secrets.choice(VALORES_ROUBO_CAIXINHA)
+        def op():
+            if self.tipo == "postgres":
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE contas SET dinheiro_sujo = "
+                        "dinheiro_sujo + %s, roubo_caixinha_em = %s "
+                        "WHERE id = %s AND roubo_caixinha_em <= %s "
+                        "RETURNING dinheiro_sujo",
+                        (valor, agora, uid, limite))
+                    return cur.fetchone()
+            cur = self.conn.execute(
+                "UPDATE contas SET dinheiro_sujo = "
+                "dinheiro_sujo + ?, roubo_caixinha_em = ? "
+                "WHERE id = ? AND roubo_caixinha_em <= ?",
+                (valor, agora, uid, limite))
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            return self.conn.execute(
+                "SELECT dinheiro_sujo FROM contas WHERE id = ?",
+                (uid,)).fetchone()
+        try:
+            linha = self._rodar(op)
+        except Exception as e:
+            print(f"[banco] erro ao creditar roubo: {type(e).__name__}: {e}", flush=True)
+            return None, 0, "Inventário indisponível agora, tenta de novo já já."
+        if not linha:
+            return self.buscar_dinheiro_sujo(uid), 0, (
+                "Essa caixinha já foi roubada há pouco. "
+                "Espera um pouco pra roubar de novo.")
+        # Ranking de faccoes: roubo concluido vale pontos
+        # pra organizacao do jogador (se ele pertencer).
+        try:
+            self._rodar(lambda: self._sql(
+                "UPDATE organizacoes SET pontos = pontos + 100 "
+                "WHERE nome = (SELECT org_nome FROM organizacao_membros "
+                "WHERE conta_id = ?)", (uid,)))
+        except Exception:
+            pass
+        return max(0, int(linha[0])), valor, None
+
+    # -- organizacoes / faccao Franca (13:24) ---------------------
+    def _sql(self, sql, params=()):
+        """SQL com ? nos dois bancos. Chamar dentro de _rodar."""
+        if self.tipo == "postgres":
+            with self.conn.cursor() as cur:
+                cur.execute(sql.replace("?", "%s"), params)
+                linhas = cur.fetchall() if cur.description else []
+                return linhas, cur.rowcount
+        cur = self.conn.execute(sql, params)
+        linhas = cur.fetchall() if cur.description else []
+        afetadas = cur.rowcount
+        self.conn.commit()
+        return linhas, afetadas
+
+    def _org_estado_sem_lock(self, nome, uid=None):
+        linhas, _ = self._sql(
+            "SELECT nome, tipo, saldo, aviso_lideres, anuncio, "
+            "frequencia, uniforme, qg_x, qg_y, qg_z, "
+            "craft_x, craft_y, craft_z, farm_x, farm_y, farm_z, "
+            "farm_pontos, pontos FROM organizacoes WHERE nome = ?",
+            (nome,))
+        if not linhas:
+            return None
+        o = linhas[0]
+        membros_linhas, _ = self._sql(
+            "SELECT c.id, c.usuario, m.cargo, m.farm, m.horas_seg "
+            "FROM organizacao_membros m "
+            "JOIN contas c ON c.id = m.conta_id "
+            "WHERE m.org_nome = ? ORDER BY "
+            "CASE m.cargo WHEN 'Líder' THEN 0 "
+            "WHEN 'Sub-líder' THEN 1 ELSE 2 END, lower(c.usuario)",
+            (nome,))
+        membros = []
+        meu_cargo = ""
+        for mid, usuario, cargo, farm, horas in membros_linhas:
+            if uid is not None and int(mid) == int(uid):
+                meu_cargo = str(cargo)
+            membros.append({
+                "id": int(mid), "usuario": str(usuario),
+                "cargo": str(cargo), "farm": int(farm or 0),
+                "horas_seg": int(horas or 0), "online": False})
+        ranking_linhas, _ = self._sql(
+            "SELECT o.nome, o.tipo, o.saldo, o.farm_pontos, o.pontos, "
+            "COUNT(m.conta_id), COALESCE(SUM(m.horas_seg), 0), "
+            "COALESCE(SUM(m.farm), 0) FROM organizacoes o "
+            "LEFT JOIN organizacao_membros m ON m.org_nome = o.nome "
+            "GROUP BY o.nome, o.tipo, o.saldo, o.farm_pontos, o.pontos")
+        ranking = [{
+            "nome": str(r[0]), "tipo": str(r[1]),
+            "saldo": int(r[2] or 0), "farm": int(r[3] or 0),
+            "pontos": int(r[4] or 0), "membros": int(r[5] or 0),
+            "horas_seg": int(r[6] or 0),
+            "farm_membros": int(r[7] or 0)} for r in ranking_linhas]
+        return {
+            "nome": str(o[0]), "tipo": str(o[1]),
+            "saldo": int(o[2] or 0), "aviso_lideres": str(o[3] or ""),
+            "anuncio": str(o[4] or ""),
+            "frequencia": int(o[5] or 101),
+            "uniforme": str(o[6] or "vermelho"),
+            "locais": {
+                "qg": [float(o[7]), float(o[8]), float(o[9])],
+                "craft": [float(o[10]), float(o[11]), float(o[12])],
+                "farm": [float(o[13]), float(o[14]), float(o[15])]},
+            "farm": int(o[16] or 0), "pontos": int(o[17] or 0),
+            "cargo": meu_cargo, "membros": membros,
+            "ranking": ranking}
+
+    def organizacao_do_usuario(self, uid):
+        def op():
+            linhas, _ = self._sql(
+                "SELECT org_nome FROM organizacao_membros "
+                "WHERE conta_id = ?", (uid,))
+            if not linhas:
+                return None
+            return self._org_estado_sem_lock(str(linhas[0][0]), uid)
+        try:
+            return self._rodar(op)
+        except Exception as e:
+            print(f"[org] erro ao buscar: {type(e).__name__}: {e}", flush=True)
+            return None
+
+    def definir_lider_franca(self, uid, dar):
+        """ADM Maria: /darlider entra lider da Franca;
+        /tiralider sai da organizacao. Devolve (estado,msg,erro)."""
+        agora = int(time.time())
+        def op():
+            if dar:
+                linhas, _ = self._sql(
+                    "SELECT org_nome, cargo FROM organizacao_membros "
+                    "WHERE conta_id = ?", (uid,))
+                if linhas and str(linhas[0][0]) == "França" \
+                        and str(linhas[0][1]) == "Líder":
+                    return (self._org_estado_sem_lock("França", uid),
+                            "Você já é líder da França.", None)
+                if linhas:
+                    self._sql(
+                        "UPDATE organizacao_membros SET org_nome = 'França', "
+                        "cargo = 'Líder' WHERE conta_id = ?", (uid,))
+                else:
+                    self._sql(
+                        "INSERT INTO organizacao_membros "
+                        "(org_nome, conta_id, cargo, entrou_em) "
+                        "VALUES ('França', ?, 'Líder', ?)", (uid, agora))
+                return (self._org_estado_sem_lock("França", uid),
+                        "Você agora é líder da França.", None)
+            linhas, _ = self._sql(
+                "SELECT org_nome, cargo FROM organizacao_membros "
+                "WHERE conta_id = ?", (uid,))
+            if not linhas or str(linhas[0][1]) != "Líder":
+                return None, "", "Você não é líder de facção."
+            nome = str(linhas[0][0])
+            self._sql("DELETE FROM organizacao_membros WHERE conta_id = ?",
+                      (uid,))
+            return None, f"Liderança da {nome} removida.", None
+        try:
+            return self._rodar(op)
+        except Exception as e:
+            print(f"[org] erro lider: {type(e).__name__}: {e}", flush=True)
+            return None, "", "Organização indisponível agora."
+
+    def registrar_horas_organizacao(self, uid, segundos):
+        segundos = max(0, min(86400, int(segundos or 0)))
+        if segundos <= 0:
+            return
+        try:
+            self._rodar(lambda: self._sql(
+                "UPDATE organizacao_membros SET horas_seg = horas_seg + ? "
+                "WHERE conta_id = ?", (segundos, uid)))
+        except Exception as e:
+            print(f"[org] erro horas: {type(e).__name__}: {e}", flush=True)
+
+    def organizacao_acao(self, uid, acao, dados, pos=None):
+        """Todas as opcoes do painel. Devolve
+        (estado|None, mensagem, erro|None, extras)."""
+        dados = dados if isinstance(dados, dict) else {}
+        acao = str(acao or "").strip()[:40]
+        agora = int(time.time())
+
+        def op():
+            linhas, _ = self._sql(
+                "SELECT org_nome, cargo FROM organizacao_membros "
+                "WHERE conta_id = ?", (uid,))
+            if not linhas:
+                return None, "", "Você não pertence a uma facção.", {}
+            nome, cargo = str(linhas[0][0]), str(linhas[0][1])
+            lider = cargo == "Líder"
+            sublider = cargo in ("Líder", "Sub-líder")
+
+            def estado():
+                return self._org_estado_sem_lock(nome, uid)
+
+            if acao in ("aviso_lideres", "anuncio"):
+                if not lider:
+                    return estado(), "", "Só o líder edita isso.", {}
+                texto = str(dados.get("texto", "")).strip()[:180]
+                coluna = "aviso_lideres" if acao == "aviso_lideres" else "anuncio"
+                self._sql(
+                    f"UPDATE organizacoes SET {coluna} = ? WHERE nome = ?",
+                    (texto, nome))
+                return estado(), ("Aviso dos líderes salvo."
+                                  if acao == "aviso_lideres"
+                                  else "Anúncio salvo."), None, {}
+            if acao == "frequencia":
+                if not lider:
+                    return estado(), "", "Só o líder muda a frequência.", {}
+                try:
+                    freq = int(dados.get("frequencia", 0))
+                except (TypeError, ValueError):
+                    freq = 0
+                if freq < 1 or freq > 999:
+                    return estado(), "", "Frequência de 1 a 999.", {}
+                self._sql(
+                    "UPDATE organizacoes SET frequencia = ? WHERE nome = ?",
+                    (freq, nome))
+                return estado(), f"Frequência da {nome}: {freq}.", None, {}
+            if acao == "uniforme":
+                if not lider:
+                    return estado(), "", "Só o líder escolhe o uniforme.", {}
+                uniforme = str(dados.get("uniforme", "")).strip().lower()
+                if uniforme not in ("vermelho", "preto", "branco"):
+                    return estado(), "", "Uniforme inválido.", {}
+                self._sql(
+                    "UPDATE organizacoes SET uniforme = ? WHERE nome = ?",
+                    (uniforme, nome))
+                return estado(), f"Uniforme {uniforme} definido.", None, {}
+            if acao == "localizacao":
+                if not lider:
+                    return estado(), "", "Só o líder muda a localização.", {}
+                local = str(dados.get("local", "")).strip().lower()
+                if local not in ("qg", "craft", "farm"):
+                    return estado(), "", "Local inválido.", {}
+                try:
+                    x = float(dados.get("x", 0)); y = float(dados.get("y", 0))
+                    z = float(dados.get("z", 0))
+                except (TypeError, ValueError):
+                    return estado(), "", "Posição inválida.", {}
+                if not (-2400 <= x <= 2400 and -2400 <= z <= 2400
+                        and -10 <= y <= 200):
+                    return estado(), "", "Posição fora do mapa.", {}
+                self._sql(
+                    f"UPDATE organizacoes SET {local}_x = ?, {local}_y = ?, "
+                    f"{local}_z = ? WHERE nome = ?", (x, y, z, nome))
+                rotulo = {"qg": "QG", "craft": "Craft", "farm": "Farm"}[local]
+                return estado(), f"Localização do {rotulo} salva aqui.", None, {}
+            if acao in ("cofre_depositar", "cofre_sacar"):
+                depositar = acao == "cofre_depositar"
+                if not depositar and not lider:
+                    return estado(), "", "Só o líder saca do cofre.", {}
+                origem = str(dados.get("origem", "carteira")).strip().lower()
+                colunas = {"carteira": "dinheiro", "banco": "banco_saldo",
+                           "sujo": "dinheiro_sujo"}
+                if origem not in colunas:
+                    return estado(), "", "Origem inválida.", {}
+                coluna = colunas[origem]
+                bruto = dados.get("valor")
+                valor = bruto if isinstance(bruto, int) \
+                    and not isinstance(bruto, bool) else 0
+                if valor <= 0 or valor > 100000000:
+                    return estado(), "", "Valor inválido.", {}
+                if depositar:
+                    _, afetadas = self._sql(
+                        f"UPDATE contas SET {coluna} = {coluna} - ? "
+                        f"WHERE id = ? AND {coluna} >= ?", (valor, uid, valor))
+                    if afetadas == 0:
+                        return estado(), "", "Saldo insuficiente.", {}
+                    self._sql(
+                        "UPDATE organizacoes SET saldo = saldo + ? "
+                        "WHERE nome = ?", (valor, nome))
+                    msg = f"Depositou R$ {valor} no cofre da {nome}."
+                else:
+                    _, afetadas = self._sql(
+                        "UPDATE organizacoes SET saldo = saldo - ? "
+                        "WHERE nome = ? AND saldo >= ?", (valor, nome, valor))
+                    if afetadas == 0:
+                        return estado(), "", "Cofre sem esse valor.", {}
+                    self._sql(
+                        f"UPDATE contas SET {coluna} = {coluna} + ? "
+                        "WHERE id = ?", (valor, uid))
+                    msg = f"Sacou R$ {valor} do cofre da {nome}."
+                carteira, saldo_banco = self._sql(
+                    "SELECT dinheiro, banco_saldo FROM contas WHERE id = ?",
+                    (uid,))[0][0]
+                sujo = self._sql(
+                    "SELECT dinheiro_sujo FROM contas WHERE id = ?",
+                    (uid,))[0][0][0]
+                return estado(), msg, None, {
+                    "dinheiro": int(carteira or 0),
+                    "banco_saldo": int(saldo_banco or 0),
+                    "dinheiro_sujo": int(sujo or 0)}
+            if acao == "convidar":
+                if not sublider:
+                    return estado(), "", "Só líder/sub-líder convida.", {}
+                alvo_nome = str(dados.get("usuario", "")).strip()[:24]
+                alvo, _ = self._sql(
+                    "SELECT id, usuario FROM contas "
+                    "WHERE lower(usuario) = lower(?)", (alvo_nome,))
+                if not alvo:
+                    return estado(), "", "Conta não encontrada.", {}
+                alvo_id = int(alvo[0][0])
+                existe, _ = self._sql(
+                    "SELECT org_nome FROM organizacao_membros "
+                    "WHERE conta_id = ?", (alvo_id,))
+                if existe:
+                    return estado(), "", (
+                        f"{alvo[0][1]} já pertence a {existe[0][0]}."), {}
+                total = self._sql(
+                    "SELECT COUNT(*) FROM organizacao_membros "
+                    "WHERE org_nome = ?", (nome,))[0][0][0]
+                if int(total or 0) >= 50:
+                    return estado(), "", "Organização cheia (50).", {}
+                self._sql(
+                    "INSERT INTO organizacao_membros "
+                    "(org_nome, conta_id, cargo, entrou_em) "
+                    "VALUES (?, ?, 'Membro', ?)", (nome, alvo_id, agora))
+                return estado(), f"{alvo[0][1]} entrou na {nome}.", None, {}
+            if acao in ("promover", "rebaixar", "remover"):
+                if not lider:
+                    return estado(), "", "Só o líder mexe nos cargos.", {}
+                alvo_nome = str(dados.get("usuario", "")).strip()[:24]
+                alvo, _ = self._sql(
+                    "SELECT c.id, c.usuario, m.cargo FROM contas c "
+                    "JOIN organizacao_membros m ON m.conta_id = c.id "
+                    "WHERE m.org_nome = ? AND lower(c.usuario) = lower(?)",
+                    (nome, alvo_nome))
+                if not alvo:
+                    return estado(), "", "Membro não encontrado.", {}
+                alvo_id, alvo_usuario, alvo_cargo = (
+                    int(alvo[0][0]), str(alvo[0][1]), str(alvo[0][2]))
+                if alvo_id == int(uid):
+                    return estado(), "", "Use /tiralider para sair da liderança.", {}
+                if acao == "remover":
+                    self._sql(
+                        "DELETE FROM organizacao_membros WHERE conta_id = ?",
+                        (alvo_id,))
+                    return estado(), f"{alvo_usuario} saiu da {nome}.", None, {}
+                ordem = ["Membro", "Sub-líder", "Líder"]
+                indice = ordem.index(alvo_cargo) if alvo_cargo in ordem else 0
+                indice += 1 if acao == "promover" else -1
+                if indice < 0 or indice >= len(ordem):
+                    return estado(), "", "Cargo já está no limite.", {}
+                novo_cargo = ordem[indice]
+                self._sql(
+                    "UPDATE organizacao_membros SET cargo = ? "
+                    "WHERE conta_id = ?", (novo_cargo, alvo_id))
+                return estado(), f"{alvo_usuario} agora é {novo_cargo}.", None, {}
+            if acao == "sair":
+                self._sql("DELETE FROM organizacao_membros WHERE conta_id = ?",
+                          (uid,))
+                return None, f"Você saiu da {nome}.", None, {}
+            if acao == "farm_coletar":
+                org = estado()
+                local = org["locais"]["farm"]
+                if pos is None or math.hypot(
+                        float(pos[0]) - local[0],
+                        float(pos[2]) - local[2]) > 100.0:
+                    return org, "", "Vai até o Farm para coletar.", {}
+                _, afetadas = self._sql(
+                    "UPDATE organizacao_membros SET farm = farm + 10, "
+                    "farm_ultimo = ? WHERE conta_id = ? AND farm_ultimo <= ?",
+                    (agora, uid, agora - 300))
+                if afetadas == 0:
+                    return org, "", "Farm em espera. Volta em 5 minutos.", {}
+                self._sql(
+                    "UPDATE organizacoes SET farm_pontos = farm_pontos + 10, "
+                    "pontos = pontos + 10 WHERE nome = ?", (nome,))
+                return estado(), "+10 de farm para a " + nome + ".", None, {}
+            if acao == "atualizar":
+                return estado(), "", None, {}
+            return estado(), "", "Opção desconhecida.", {}
+
+        try:
+            return self._rodar(op)
+        except Exception as e:
+            print(f"[org] erro acao {acao}: {type(e).__name__}: {e}", flush=True)
+            return None, "", "Organização indisponível agora.", {}
 
 
 banco = BancoContas()
@@ -860,7 +1471,6 @@ async def espalhar_perto(msg: dict, origem_ws, origem_pos):
     if origem_pos is None:
         return
     texto = json.dumps(msg)
-    mortos = []
     for ws in list(_candidatos(origem_pos)):
         j = jogadores.get(ws)
         if j is None or ws is origem_ws:
@@ -868,11 +1478,96 @@ async def espalhar_perto(msg: dict, origem_ws, origem_pos):
         pos = j.get("pos")
         if pos is None:
             continue
-        dist = math.dist(origem_pos, pos)
-        if dist > VOZ_ALCANCE_M:
+        if math.dist(origem_pos, pos) > VOZ_ALCANCE_M:
             continue
         _enfileirar(ws, texto)
-    _ = mortos
+
+
+async def espalhar_voz(msg: dict, origem_ws, eu):
+    """VOIP de perto + radio da faccao: quem equipou a
+    mesma frequencia no tablet ouve de qualquer distancia;
+    perto continua ouvindo a voz natural."""
+    texto = json.dumps(msg)
+    freq = int(eu.get("radio_freq") or 0)
+    destinos = set()
+    origem_pos = eu.get("pos")
+    if origem_pos is not None:
+        for ws in list(_candidatos(origem_pos)):
+            j = jogadores.get(ws)
+            if j is None or ws is origem_ws or j.get("pos") is None:
+                continue
+            if math.dist(origem_pos, j["pos"]) <= VOZ_ALCANCE_M:
+                destinos.add(ws)
+    if freq > 0:
+        for ws, j in list(jogadores.items()):
+            if ws is not origem_ws and int(j.get("radio_freq") or 0) == freq:
+                destinos.add(ws)
+    for ws in destinos:
+        _enfileirar(ws, texto)
+
+
+def _org_com_online(estado):
+    """Preenche online e horas da sessao atual no estado."""
+    if not estado:
+        return None
+    estado = dict(estado)
+    agora = time.monotonic()
+    online_ids = {j["id"] for j in jogadores.values()}
+    membros = []
+    horas_sessao_org = 0
+    for membro in estado.get("membros", []):
+        membro = dict(membro)
+        membro["online"] = membro.get("id") in online_ids
+        if membro["online"]:
+            for j in jogadores.values():
+                if j["id"] == membro.get("id") \
+                        and j.get("organizacao") == estado.get("nome"):
+                    sessao = max(0, int(agora - float(
+                        j.get("org_inicio") or agora)))
+                    membro["horas_seg"] = int(membro.get("horas_seg") or 0) + sessao
+                    horas_sessao_org += sessao
+                    break
+        membros.append(membro)
+    estado["membros"] = membros
+    ranking = []
+    for item in estado.get("ranking", []):
+        item = dict(item)
+        if item.get("nome") == estado.get("nome"):
+            item["horas_seg"] = int(item.get("horas_seg") or 0) \
+                + horas_sessao_org
+        ranking.append(item)
+    estado["ranking"] = ranking
+    return estado
+
+
+async def _enviar_organizacao(ws, eu, msg="", estado=None, extras=None):
+    if estado is None:
+        estado = await asyncio.to_thread(
+            banco.organizacao_do_usuario, eu["id"])
+    if estado:
+        if eu.get("organizacao") != estado.get("nome"):
+            eu["org_inicio"] = time.monotonic()
+        eu["organizacao"] = estado.get("nome", "")
+        eu["org_cargo"] = estado.get("cargo", "")
+    else:
+        eu["organizacao"] = ""
+        eu["org_cargo"] = ""
+    payload = {"tipo": "organizacao",
+               "estado": _org_com_online(estado), "msg": msg}
+    if extras:
+        payload.update(extras)
+    _enfileirar(ws, json.dumps(payload))
+
+
+async def _espalhar_organizacao(nomes, msg="", alvo_usuario="", menos=None):
+    nomes = {n for n in nomes if n}
+    alvo = str(alvo_usuario or "").strip().lower()
+    for ws, eu in list(jogadores.items()):
+        if ws is menos:
+            continue
+        if eu.get("organizacao") in nomes \
+                or (alvo and str(eu.get("usuario", "")).lower() == alvo):
+            await _enviar_organizacao(ws, eu, msg)
 
 
 def _voz_permitida(eu) -> bool:
@@ -935,7 +1630,16 @@ async def atender(ws, *_args):
                     await ws.send(json.dumps({"tipo": "erro", "msg": "Essa conta já está no jogo."}))
                     continue
                 visual_conta = await asyncio.to_thread(banco.buscar_visual, uid)
+                carteira_conta, saldo_conta = await asyncio.to_thread(
+                    banco.buscar_dinheiro, uid)
+                sujo_conta = await asyncio.to_thread(
+                    banco.buscar_dinheiro_sujo, uid)
+                org_conta = await asyncio.to_thread(
+                    banco.organizacao_do_usuario, uid)
                 eu = {"id": uid, "usuario": usuario, "visual": visual_conta,
+                      "organizacao": (org_conta or {}).get("nome", ""),
+                      "org_cargo": (org_conta or {}).get("cargo", ""),
+                      "org_inicio": time.monotonic(), "radio_freq": 0,
                       "pos": None, "voz_tokens": VOZ_RAJADA,
                       "voz_ultimo": time.monotonic(), "arena_id": None,
                       "arena_time": "", "arena_hp": 100,
@@ -949,7 +1653,11 @@ async def atender(ws, *_args):
                 jogadores[ws] = eu
                 eu["tarefa_envio"] = asyncio.create_task(_escritor(ws, eu))
                 resposta = {"tipo": "login_ok", "id": uid,
-                            "online": len(jogadores)}
+                            "online": len(jogadores),
+                            "dinheiro": carteira_conta,
+                            "banco_saldo": saldo_conta,
+                            "dinheiro_sujo": sujo_conta,
+                            "organizacao": _org_com_online(org_conta)}
                 if visual_conta:
                     # Roupa salva na conta: o cliente aplica ao entrar
                     # (vale reabrindo o jogo e em outro celular).
@@ -969,6 +1677,8 @@ async def atender(ws, *_args):
                 # todo mundo no login (500 visuais de uma vez):
                 # chega quando o outro entrar no raio dele.
                 print(f"[+] {usuario} entrou ({len(jogadores)} online)", flush=True)
+                if eu.get("organizacao"):
+                    await _espalhar_organizacao({eu["organizacao"]}, menos=ws)
             elif tipo == "chat":
                 texto = str(m.get("texto", "")).strip()[:120]
                 if texto:
@@ -981,6 +1691,98 @@ async def atender(ws, *_args):
                     await _mandar_interesse(
                         {"tipo": "visual", "id": eu["id"],
                          "aparencia": visual}, eu)
+            elif tipo in ("banco_depositar", "banco_sacar"):
+                # Pickup da caixinha: depositar carteira->banco,
+                # sacar banco->carteira. Quem valida saldo e o
+                # servidor; cliente velho nem manda isso.
+                bruto = m.get("valor")
+                valor = bruto if isinstance(bruto, int) \
+                    and not isinstance(bruto, bool) else 0
+                if valor <= 0 or valor > 10000000:
+                    await ws.send(json.dumps(
+                        {"tipo": "banco_erro",
+                         "msg": "Valor inválido."}))
+                    continue
+                depositar = tipo == "banco_depositar"
+                carteira, saldo, erro = await asyncio.to_thread(
+                    banco.mover_dinheiro, eu["id"], valor, depositar)
+                if erro:
+                    await ws.send(json.dumps(
+                        {"tipo": "banco_erro", "msg": erro,
+                         "dinheiro": carteira,
+                         "banco_saldo": saldo}))
+                else:
+                    await ws.send(json.dumps(
+                        {"tipo": "banco_ok",
+                         "dinheiro": carteira,
+                         "banco_saldo": saldo,
+                         "msg": (f"Depositou R$ {valor} no banco."
+                                 if depositar else
+                                 f"Sacou R$ {valor} do banco.")}))
+            elif tipo == "roubo_caixinha_concluido":
+                # Terminou de pegar o dinheiro da caixinha:
+                # credita DINHEIRO SUJO na mochila/inventario
+                # da conta. Nao vai pro banco nem pra
+                # carteira/mao. Valor/cooldown do servidor.
+                total_sujo, creditado, erro = \
+                    await asyncio.to_thread(
+                        banco.creditar_roubo_caixinha, eu["id"])
+                if erro:
+                    await ws.send(json.dumps(
+                        {"tipo": "inventario_erro",
+                         "msg": erro,
+                         "dinheiro_sujo": total_sujo}))
+                else:
+                    await ws.send(json.dumps(
+                        {"tipo": "inventario_ok",
+                         "dinheiro_sujo": total_sujo,
+                         "valor": creditado,
+                         "msg": ("+R$ "
+                                 + f"{creditado:,}".replace(
+                                     ",", ".")
+                                 + " de dinheiro sujo "
+                                 "na mochila.")}))
+            elif tipo == "organizacao_lider":
+                # /darlider e /tiralider: so a conta ADM Maria,
+                # conferido no servidor (cliente nao manda cargo).
+                if str(eu.get("usuario", "")).strip().lower() != "maria":
+                    await ws.send(json.dumps(
+                        {"tipo": "organizacao_erro",
+                         "msg": "Sem permissão ADM."}))
+                    continue
+                nome_antes = eu.get("organizacao", "")
+                estado, msg_org, erro = await asyncio.to_thread(
+                    banco.definir_lider_franca, eu["id"],
+                    bool(m.get("dar", False)))
+                if erro:
+                    await ws.send(json.dumps(
+                        {"tipo": "organizacao_erro", "msg": erro}))
+                    continue
+                await _enviar_organizacao(ws, eu, msg_org, estado)
+                await _espalhar_organizacao(
+                    {nome_antes, eu.get("organizacao", "")}, msg_org,
+                    menos=ws)
+            elif tipo == "organizacao_acao":
+                # Todas as opcoes do painel da faccao: o
+                # servidor valida cargo/saldo/posicao e devolve
+                # o estado novo pra todos os membros online.
+                nome_antes = eu.get("organizacao", "")
+                acao_org = str(m.get("acao", ""))[:40]
+                dados_org = m.get("dados") if isinstance(
+                    m.get("dados"), dict) else {}
+                estado, msg_org, erro, extras = await asyncio.to_thread(
+                    banco.organizacao_acao, eu["id"], acao_org,
+                    dados_org, eu.get("pos"))
+                if erro:
+                    payload = {"tipo": "organizacao_erro", "msg": erro,
+                               "estado": _org_com_online(estado)}
+                    await ws.send(json.dumps(payload))
+                    continue
+                await _enviar_organizacao(
+                    ws, eu, msg_org, estado, extras)
+                await _espalhar_organizacao(
+                    {nome_antes, eu.get("organizacao", "")}, msg_org,
+                    str(dados_org.get("usuario", "")), menos=ws)
             elif tipo == "pos":
                 try:
                     msg = {"tipo": "pos", "id": eu["id"],
@@ -991,6 +1793,11 @@ async def atender(ws, *_args):
                 # Ultima posicao conhecida: e ela que decide quem
                 # ouve a voz de quem (VOIP por proximidade).
                 eu["pos"] = (_num(m, "x"), _num(m, "y"), _num(m, "z"))
+                try:
+                    eu["radio_freq"] = max(
+                        0, min(999, int(m.get("radio_freq", 0) or 0)))
+                except (TypeError, ValueError):
+                    eu["radio_freq"] = 0
                 _grade_mover(ws, eu, eu["pos"])
                 # Extras do carro (cliente novo): modelo, se esta
                 # dirigindo, inclinacao, volante, velocidade e onde
@@ -1007,6 +1814,7 @@ async def atender(ws, *_args):
                     msg["arena_arma"] = arma_arena if (
                         eu.get("arena_id") and arma_arena in ARMAS_ARENA) else ""
                     msg["celular"] = bool(m.get("celular", False))
+                    msg["tablet"] = bool(m.get("tablet", False))
                     # Entrar/sair do carro: fase, porta e pose sentada.
                     msg["carro_fase"] = max(0, min(3, int(m.get("carro_fase", 0) or 0)))
                     msg["porta"] = max(0.0, min(1.0, _num(m, "porta", 1.0)))
@@ -1018,12 +1826,16 @@ async def atender(ws, *_args):
                 # abaixado/pitch/strafe/rolar/murro/virada/atirando.
                 for chave_bool in ("mirando", "abaixado", "correndo",
                                    "atirando", "recarregando", "chao",
-                                   "rolando", "murro", "morto", "nadando", "voando"):
+                                   "rolando", "murro", "morto", "nadando", "voando",
+                                   "roubando", "mochila_dinheiro"):
                     msg[chave_bool] = bool(m.get(chave_bool, False))
                 msg["pitch"] = max(-1.1, min(0.55, _num(m, "pitch", 2.0)))
                 msg["vyaw"] = _num(m, "vyaw", 4.0)
                 msg["fase"] = max(0.0, min(1.0, _num(m, "fase", 1.0)))
                 msg["fase_armada"] = max(0.0, min(1.0, _num(m, "fase_armada", 1.0)))
+                msg["roubo_fase"] = max(0.0, min(1.0, _num(m, "roubo_fase", 1.0)))
+                # Procurado do roubo: 5 min com a mochila nas costas.
+                msg["procurado_restante"] = max(0.0, min(300.0, _num(m, "procurado_restante", 300.0)))
                 danca = _texto_curto(m.get("danca"), 24)
                 msg["danca"] = danca if (danca or "").startswith("danca_") else ""
                 # Seq do pos: cliente ignora pacote atrasado.
@@ -1323,18 +2135,26 @@ async def atender(ws, *_args):
                     seq = int(m.get("seq", 0)) % 65536
                 except (TypeError, ValueError):
                     seq = 0
-                await espalhar_perto(
+                await espalhar_voz(
                     {"tipo": "voz", "id": eu["id"], "seq": seq,
                      "dados": dados},
-                    ws, eu.get("pos"),
+                    ws, eu,
                 )
     except websockets.ConnectionClosed:
         pass
     finally:
         if eu is not None:
+            org_antes = eu.get("organizacao", "")
+            if org_antes:
+                await asyncio.to_thread(
+                    banco.registrar_horas_organizacao, eu["id"],
+                    int(time.monotonic()
+                        - float(eu.get("org_inicio") or time.monotonic())))
             await _sair_arena(ws, eu)
             _grade_remover(ws, eu)
             jogadores.pop(ws, None)
+            if org_antes:
+                await _espalhar_organizacao({org_antes})
             if not jogadores:
                 # Todo mundo saiu: telao desliga de vez, nao
                 # fica video velho esperando o proximo entrar.
