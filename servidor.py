@@ -1879,7 +1879,12 @@ def sanitizar_visual(bruto):
         return None
     limpo = {}
     for chave in CHAVES_VISUAL:
-        v = _texto_curto(bruto.get(chave))
+        # cordao carrega base+mochila+suporte_arma_rgb_*
+        # (ate 50 letras): com o limite de 40 o token do
+        # suporte chegava cortado e o outro jogador nao
+        # via o suporte (Amado 2026-12-24 16:48).
+        v = _texto_curto(bruto.get(chave),
+                         80 if chave == "cordao" else 40)
         if v:
             limpo[chave] = v
     for chave in CHAVES_VISUAL_DICT:
@@ -2762,22 +2767,22 @@ async def atender(ws, *_args):
                     msg["pescando"] = bool(m.get("pescando", False))
                     # Sirene da viatura: o outro ouve igual
                     # (modo/manual/buzina validados, so viatura).
-                    msg["sirene"] = bool(m.get("sirene", False)) and carro == "viatura"
-                    msg["giroflex"] = bool(m.get("giroflex", False)) and carro == "viatura"
+                    msg["sirene"] = bool(m.get("sirene", False)) and carro in ("viatura", "viatura_trailblazer")
+                    msg["giroflex"] = bool(m.get("giroflex", False)) and carro in ("viatura", "viatura_trailblazer")
                     _modo_sirene = _texto_curto(m.get("sirene_modo"), 12)
                     msg["sirene_modo"] = _modo_sirene if (
-                        carro == "viatura" and _modo_sirene in (
+                        carro in ("viatura", "viatura_trailblazer") and _modo_sirene in (
                             "giroflex", "wail", "yelp", "hilo",
                             "phaser", "piercer", "manual")) else ""
                     try:
                         msg["sirene_manual"] = max(0.0, min(1.0,
                             float(m.get("sirene_manual", 0.0) or 0.0))) \
-                            if carro == "viatura" else 0.0
+                            if carro in ("viatura", "viatura_trailblazer") else 0.0
                     except (TypeError, ValueError):
                         msg["sirene_manual"] = 0.0
                     _buzina = _texto_curto(m.get("buzina"), 8)
                     msg["buzina"] = _buzina if (
-                        carro == "viatura"
+                        carro in ("viatura", "viatura_trailblazer")
                         and _buzina in ("air", "horn")) else ""
                     # Entrar/sair do carro: fase, porta e pose sentada.
                     msg["carro_fase"] = max(0, min(3, int(m.get("carro_fase", 0) or 0)))
