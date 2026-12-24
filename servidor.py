@@ -307,6 +307,19 @@ class BancoContas:
                         "980.8, 11.5, 1034.9) "
                         "ON CONFLICT (nome) DO NOTHING"
                     )
+                    # General Federal/adjuntos (Amado
+                    # 2026-12-24 15:42): topo da DP nao e
+                    # Lider/Comando. Migra cargo antigo.
+                    cur.execute(
+                        "UPDATE organizacao_membros SET "
+                        "cargo = 'General Federal' WHERE "
+                        "org_nome = 'Polícia Civil' AND "
+                        "cargo = 'Líder'")
+                    cur.execute(
+                        "UPDATE organizacao_membros SET "
+                        "cargo = 'Adjunto' WHERE "
+                        "org_nome = 'Polícia Civil' AND "
+                        "cargo = 'Sub-líder'")
             else:
                 self.conn.execute(
                     "CREATE TABLE IF NOT EXISTS contas ("
@@ -410,6 +423,18 @@ class BancoContas:
                     "190, 'preto', 980.8, 11.5, 1050.9, "
                     "980.8, 11.5, 1034.9)"
                 )
+                # General Federal/adjuntos (15:42): migra
+                # cargo antigo da DP p/ o nome novo.
+                self.conn.execute(
+                    "UPDATE organizacao_membros SET "
+                    "cargo = 'General Federal' WHERE "
+                    "org_nome = 'Polícia Civil' AND "
+                    "cargo = 'Líder'")
+                self.conn.execute(
+                    "UPDATE organizacao_membros SET "
+                    "cargo = 'Adjunto' WHERE "
+                    "org_nome = 'Polícia Civil' AND "
+                    "cargo = 'Sub-líder'")
                 self.conn.commit()
 
     def _eh_unico(self, e) -> bool:
@@ -522,40 +547,47 @@ class BancoContas:
     def definir_cargo_adm(self, alvo_nome, dar):
         """CEO: /daradm nome poe ADM na conta, /tiraradm
         nome tira. CEO (Maria) nao muda nunca. Devolve
-        (alvo_id, alvo_usuario, cargo_novo, erro|None)."""
-        alvo_nome = str(alvo_nome or "").strip()[:24]
+        (alvo_id, alvo_usuario, cargo_novo, erro|None,
+        aviso|None). Ja estar no cargo pedido NAO e erro
+        (01:05): o aviso volta, mas quem chama reavisa o
+        alvo online mesmo assim — se o primeiro aviso se
+        perdeu (celular sem o cargo aplicado), dar de
+        novo destrava na hora, sem sair e entrar."""
+        # Espaco dobrado digitado no painel/chat nao pode
+        # virar "conta nao encontrada" (01:09).
+        alvo_nome = " ".join(str(alvo_nome or "").split())[:24]
         if len(alvo_nome) < 3:
-            return 0, "", "", "Escreve o nome da conta do jogador."
+            return 0, "", "", "Escreve o nome da conta do jogador.", None
         if alvo_nome.lower() == CONTA_CEO:
             return 0, alvo_nome, "CEO", (
                 "A conta Maria já é CEO. "
-                "CEO não se dá nem se tira.")
+                "CEO não se dá nem se tira."), None
         def op():
             alvo, _ = self._sql(
                 "SELECT id, usuario, cargo_adm FROM contas "
                 "WHERE lower(usuario) = lower(?)", (alvo_nome,))
             if not alvo:
-                return 0, "", "", "Conta não encontrada."
+                return 0, "", "", "Conta não encontrada.", None
             alvo_id = int(alvo[0][0])
             alvo_usuario = str(alvo[0][1])
             atual = str(alvo[0][2] or "").strip().upper()
             if dar and atual == "ADM":
-                return alvo_id, alvo_usuario, "ADM", (
+                return alvo_id, alvo_usuario, "ADM", None, (
                     f"{alvo_usuario} já é ADM.")
             if not dar and atual != "ADM":
-                return alvo_id, alvo_usuario, "", (
+                return alvo_id, alvo_usuario, "", None, (
                     f"{alvo_usuario} não é ADM.")
             novo = "ADM" if dar else ""
             self._sql(
                 "UPDATE contas SET cargo_adm = ? WHERE id = ?",
                 (novo, alvo_id))
-            return alvo_id, alvo_usuario, novo, None
+            return alvo_id, alvo_usuario, novo, None, None
         try:
             return self._rodar(op)
         except Exception as e:
             print(f"[cargo] erro definir: {type(e).__name__}: {e}",
                   flush=True)
-            return 0, "", "", "Cargo de ADM indisponível agora."
+            return 0, "", "", "Cargo de ADM indisponível agora.", None
 
     def buscar_visual(self, uid):
         """Aparencia salva na conta (dict) ou None."""
@@ -900,6 +932,26 @@ class BancoContas:
         self.conn.commit()
         return linhas, afetadas
 
+    @staticmethod
+    def _cargo_topo_org(nome):
+        # DP: General Federal. Franca: Lider.
+        return "General Federal" if nome == "Polícia Civil" else "Líder"
+
+    @staticmethod
+    def _cargo_segundo_org(nome):
+        # DP: adjuntos (braco direito/esquerdo do
+        # General Federal). Franca: Sub-lider.
+        return "Adjunto" if nome == "Polícia Civil" else "Sub-líder"
+
+    @classmethod
+    def _normalizar_cargo_org(cls, nome, cargo):
+        c = str(cargo or "").strip()
+        if nome == "Polícia Civil":
+            return {"Líder": "General Federal",
+                    "Sub-líder": "Adjunto"}.get(c, c)
+        return {"General Federal": "Líder",
+                "Adjunto": "Sub-líder"}.get(c, c)
+
     def _org_estado_sem_lock(self, nome, uid=None):
         linhas, _ = self._sql(
             "SELECT nome, tipo, saldo, aviso_lideres, anuncio, "
@@ -915,17 +967,19 @@ class BancoContas:
             "FROM organizacao_membros m "
             "JOIN contas c ON c.id = m.conta_id "
             "WHERE m.org_nome = ? ORDER BY "
-            "CASE m.cargo WHEN 'Líder' THEN 0 "
+            "CASE m.cargo WHEN 'General Federal' THEN 0 "
+            "WHEN 'Líder' THEN 0 WHEN 'Adjunto' THEN 1 "
             "WHEN 'Sub-líder' THEN 1 ELSE 2 END, lower(c.usuario)",
             (nome,))
         membros = []
         meu_cargo = ""
         for mid, usuario, cargo, farm, horas in membros_linhas:
+            cargo = self._normalizar_cargo_org(nome, cargo)
             if uid is not None and int(mid) == int(uid):
-                meu_cargo = str(cargo)
+                meu_cargo = cargo
             membros.append({
                 "id": int(mid), "usuario": str(usuario),
-                "cargo": str(cargo), "farm": int(farm or 0),
+                "cargo": cargo, "farm": int(farm or 0),
                 "horas_seg": int(horas or 0), "online": False})
         ranking_linhas, _ = self._sql(
             "SELECT o.nome, o.tipo, o.saldo, o.farm_pontos, o.pontos, "
@@ -967,6 +1021,42 @@ class BancoContas:
             print(f"[org] erro ao buscar: {type(e).__name__}: {e}", flush=True)
             return None
 
+    def acesso_delegacia(self, uid, piso, usuario=""):
+        """Elevador da delegacia (09:34): piso 2 so lideres
+        autorizados da Policia Civil; piso 3 so membros da
+        Policia Civil. CEO Maria entra nos dois (topo da
+        hierarquia). Devolve (ok,msg,cargo)."""
+        try:
+            piso = int(piso)
+        except (TypeError, ValueError):
+            return False, "Piso inválido.", ""
+        if piso not in (2, 3):
+            return False, "Piso inválido.", ""
+        if str(usuario or "").strip().lower() == "maria":
+            return True, "Acesso liberado, CEO.", "CEO"
+        def op():
+            linhas, _ = self._sql(
+                "SELECT org_nome, cargo FROM organizacao_membros "
+                "WHERE conta_id = ?", (uid,))
+            if not linhas:
+                return "", ""
+            return str(linhas[0][0]), str(linhas[0][1] or "")
+        try:
+            org, cargo = self._rodar(op)
+        except Exception as e:
+            print(f"[delegacia] erro acesso: {type(e).__name__}: {e}",
+                  flush=True)
+            return False, "Não consegui conferir a permissão.", ""
+        if org != "Polícia Civil":
+            return False, ("Acesso restrito: só a Polícia Civil "
+                           "usa esse piso."), cargo
+        cargo = self._normalizar_cargo_org(org, cargo)
+        if piso == 2 and cargo not in ("General Federal", "Adjunto"):
+            return False, ("Acesso restrito: só o General "
+                           "Federal e os adjuntos entram "
+                           "na administração."), cargo
+        return True, "Acesso liberado.", cargo
+
     def definir_lider_org(self, uid, dar, nome="França"):
         """ADM Maria: /darlider entra lider da Franca e
         /darliderpolicia lider da Policia Civil; os
@@ -975,35 +1065,46 @@ class BancoContas:
         if nome not in ("França", "Polícia Civil"):
             return None, "", "Organização inválida."
         agora = int(time.time())
+        topo = self._cargo_topo_org(nome)
         def op():
             if dar:
                 linhas, _ = self._sql(
                     "SELECT org_nome, cargo FROM organizacao_membros "
                     "WHERE conta_id = ?", (uid,))
                 if linhas and str(linhas[0][0]) == nome \
-                        and str(linhas[0][1]) == "Líder":
+                        and self._normalizar_cargo_org(
+                            nome, linhas[0][1]) == topo:
                     return (self._org_estado_sem_lock(nome, uid),
+                            f"Você já é o {topo} da {nome}."
+                            if nome == "Polícia Civil" else
                             f"Você já é líder da {nome}.", None)
                 if linhas:
                     self._sql(
                         "UPDATE organizacao_membros SET org_nome = ?, "
-                        "cargo = 'Líder' WHERE conta_id = ?", (nome, uid))
+                        "cargo = ? WHERE conta_id = ?", (nome, topo, uid))
                 else:
                     self._sql(
                         "INSERT INTO organizacao_membros "
                         "(org_nome, conta_id, cargo, entrou_em) "
-                        "VALUES (?, ?, 'Líder', ?)", (nome, uid, agora))
+                        "VALUES (?, ?, ?, ?)", (nome, uid, topo, agora))
                 return (self._org_estado_sem_lock(nome, uid),
+                        f"Você agora é o {topo} da {nome}."
+                        if nome == "Polícia Civil" else
                         f"Você agora é líder da {nome}.", None)
             linhas, _ = self._sql(
                 "SELECT org_nome, cargo FROM organizacao_membros "
                 "WHERE conta_id = ?", (uid,))
             if not linhas or str(linhas[0][0]) != nome \
-                    or str(linhas[0][1]) != "Líder":
-                return None, "", f"Você não é líder da {nome}."
+                    or self._normalizar_cargo_org(
+                        nome, linhas[0][1]) != topo:
+                return None, "", (f"Você não é o {topo} da {nome}."
+                                  if nome == "Polícia Civil" else
+                                  f"Você não é líder da {nome}.")
             self._sql("DELETE FROM organizacao_membros WHERE conta_id = ?",
                       (uid,))
-            return None, f"Liderança da {nome} removida.", None
+            return None, (f"Cargo de {topo} da {nome} removido."
+                          if nome == "Polícia Civil" else
+                          f"Liderança da {nome} removida."), None
         try:
             return self._rodar(op)
         except Exception as e:
@@ -1035,8 +1136,13 @@ class BancoContas:
                 "SELECT org_nome, cargo FROM organizacao_membros "
                 "WHERE conta_id = ?", (alvo_id,))
             if atual and str(atual[0][0]) == nome_org \
-                    and str(atual[0][1]) == "Líder":
+                    and self._normalizar_cargo_org(
+                        nome_org, atual[0][1]) == \
+                    self._cargo_topo_org(nome_org):
                 return None, alvo_id, alvo_usuario, (
+                    f"{alvo_usuario} já é o "
+                    f"{self._cargo_topo_org(nome_org)} da {nome_org}."
+                    if nome_org == "Polícia Civil" else
                     f"{alvo_usuario} já é líder da {nome_org}.")
             self._sql(
                 "DELETE FROM organizacao_convites_lider "
@@ -1083,8 +1189,13 @@ class BancoContas:
                 "SELECT org_nome, cargo FROM organizacao_membros "
                 "WHERE conta_id = ?", (alvo_id,))
             if not atual or str(atual[0][0]) != nome_org \
-                    or str(atual[0][1]) != "Líder":
+                    or self._normalizar_cargo_org(
+                        nome_org, atual[0][1]) != \
+                    self._cargo_topo_org(nome_org):
                 return alvo_id, alvo_usuario, (
+                    f"{alvo_usuario} não é o "
+                    f"{self._cargo_topo_org(nome_org)} da {nome_org}."
+                    if nome_org == "Polícia Civil" else
                     f"{alvo_usuario} não é líder da {nome_org}.")
             self._sql(
                 "DELETE FROM organizacao_membros "
@@ -1160,28 +1271,35 @@ class BancoContas:
                     estado = self._org_estado_sem_lock(
                         str(atual[0][0]), uid)
                 return estado, (
+                    f"Você recusou ser o "
+                    f"{self._cargo_topo_org(nome_org)} da {nome_org}."
+                    if nome_org == "Polícia Civil" else
                     f"Você recusou ser líder da {nome_org}."
                 ), None, nome_org, de_usuario
-            # Um lider por organizacao: o antigo vira Membro.
+            # Um topo por organizacao: o antigo vira Membro
+            # (na DP, um so General Federal).
+            topo = self._cargo_topo_org(nome_org)
             self._sql(
                 "UPDATE organizacao_membros SET cargo = 'Membro' "
-                "WHERE org_nome = ? AND cargo = 'Líder' "
-                "AND conta_id <> ?", (nome_org, uid))
+                "WHERE org_nome = ? AND cargo IN (?, 'Líder') "
+                "AND conta_id <> ?", (nome_org, topo, uid))
             atual, _ = self._sql(
                 "SELECT org_nome FROM organizacao_membros "
                 "WHERE conta_id = ?", (uid,))
             if atual:
                 self._sql(
                     "UPDATE organizacao_membros SET org_nome = ?, "
-                    "cargo = 'Líder' WHERE conta_id = ?",
-                    (nome_org, uid))
+                    "cargo = ? WHERE conta_id = ?",
+                    (nome_org, topo, uid))
             else:
                 self._sql(
                     "INSERT INTO organizacao_membros "
                     "(org_nome, conta_id, cargo, entrou_em) "
-                    "VALUES (?, ?, 'Líder', ?)",
-                    (nome_org, uid, agora))
+                    "VALUES (?, ?, ?, ?)",
+                    (nome_org, uid, topo, agora))
             return (self._org_estado_sem_lock(nome_org, uid),
+                    f"Você agora é o {topo} da {nome_org}."
+                    if nome_org == "Polícia Civil" else
                     f"Você agora é líder da {nome_org}.",
                     None, nome_org, de_usuario)
 
@@ -1216,16 +1334,21 @@ class BancoContas:
                 "WHERE conta_id = ?", (uid,))
             if not linhas:
                 return None, "", "Você não pertence a uma organização.", {}
-            nome, cargo = str(linhas[0][0]), str(linhas[0][1])
-            lider = cargo == "Líder"
-            sublider = cargo in ("Líder", "Sub-líder")
+            nome = str(linhas[0][0])
+            cargo = self._normalizar_cargo_org(nome, linhas[0][1])
+            topo = self._cargo_topo_org(nome)
+            segundo = self._cargo_segundo_org(nome)
+            lider = cargo == topo
+            sublider = cargo in (topo, segundo)
+            rotulo_topo = ("o General Federal"
+                           if nome == "Polícia Civil" else "o líder")
 
             def estado():
                 return self._org_estado_sem_lock(nome, uid)
 
             if acao in ("aviso_lideres", "anuncio"):
                 if not lider:
-                    return estado(), "", "Só o líder edita isso.", {}
+                    return estado(), "", f"Só {rotulo_topo} edita isso.", {}
                 texto = str(dados.get("texto", "")).strip()[:180]
                 coluna = "aviso_lideres" if acao == "aviso_lideres" else "anuncio"
                 self._sql(
@@ -1236,7 +1359,7 @@ class BancoContas:
                                   else "Anúncio salvo."), None, {}
             if acao == "frequencia":
                 if not lider:
-                    return estado(), "", "Só o líder muda a frequência.", {}
+                    return estado(), "", f"Só {rotulo_topo} muda a frequência.", {}
                 try:
                     freq = int(dados.get("frequencia", 0))
                 except (TypeError, ValueError):
@@ -1249,7 +1372,7 @@ class BancoContas:
                 return estado(), f"Frequência da {nome}: {freq}.", None, {}
             if acao == "uniforme":
                 if not lider:
-                    return estado(), "", "Só o líder escolhe o uniforme.", {}
+                    return estado(), "", f"Só {rotulo_topo} escolhe o uniforme.", {}
                 uniforme = str(dados.get("uniforme", "")).strip().lower()
                 if uniforme not in ("vermelho", "preto", "branco"):
                     return estado(), "", "Uniforme inválido.", {}
@@ -1259,7 +1382,7 @@ class BancoContas:
                 return estado(), f"Uniforme {uniforme} definido.", None, {}
             if acao == "localizacao":
                 if not lider:
-                    return estado(), "", "Só o líder muda a localização.", {}
+                    return estado(), "", f"Só {rotulo_topo} muda a localização.", {}
                 local = str(dados.get("local", "")).strip().lower()
                 if local not in ("qg", "craft", "farm"):
                     return estado(), "", "Local inválido.", {}
@@ -1279,7 +1402,7 @@ class BancoContas:
             if acao in ("cofre_depositar", "cofre_sacar"):
                 depositar = acao == "cofre_depositar"
                 if not depositar and not lider:
-                    return estado(), "", "Só o líder saca do cofre.", {}
+                    return estado(), "", f"Só {rotulo_topo} saca do cofre.", {}
                 origem = str(dados.get("origem", "carteira")).strip().lower()
                 colunas = {"carteira": "dinheiro", "banco": "banco_saldo",
                            "sujo": "dinheiro_sujo"}
@@ -1323,7 +1446,10 @@ class BancoContas:
                     "dinheiro_sujo": int(sujo or 0)}
             if acao == "convidar":
                 if not sublider:
-                    return estado(), "", "Só líder/sub-líder convida.", {}
+                    return estado(), "", (
+                        "Só o General Federal/adjuntos convida."
+                        if nome == "Polícia Civil" else
+                        "Só líder/sub-líder convida."), {}
                 alvo_nome = str(dados.get("usuario", "")).strip()[:24]
                 alvo, _ = self._sql(
                     "SELECT id, usuario FROM contas "
@@ -1349,7 +1475,7 @@ class BancoContas:
                 return estado(), f"{alvo[0][1]} entrou na {nome}.", None, {}
             if acao in ("promover", "rebaixar", "remover"):
                 if not lider:
-                    return estado(), "", "Só o líder mexe nos cargos.", {}
+                    return estado(), "", f"Só {rotulo_topo} mexe nos cargos.", {}
                 alvo_nome = str(dados.get("usuario", "")).strip()[:24]
                 alvo, _ = self._sql(
                     "SELECT c.id, c.usuario, m.cargo FROM contas c "
@@ -1361,14 +1487,34 @@ class BancoContas:
                 alvo_id, alvo_usuario, alvo_cargo = (
                     int(alvo[0][0]), str(alvo[0][1]), str(alvo[0][2]))
                 if alvo_id == int(uid):
-                    return estado(), "", "Use /tiralider para sair da liderança.", {}
+                    return estado(), "", (
+                        "Use /tiralider para sair do cargo de "
+                        "General Federal."
+                        if nome == "Polícia Civil" else
+                        "Use /tiralider para sair da liderança."), {}
                 if acao == "remover":
                     self._sql(
                         "DELETE FROM organizacao_membros WHERE conta_id = ?",
                         (alvo_id,))
                     return estado(), f"{alvo_usuario} saiu da {nome}.", None, {}
-                ordem = ["Membro", "Sub-líder", "Líder"]
-                indice = ordem.index(alvo_cargo) if alvo_cargo in ordem else 0
+                # DP: Membro -> Adjunto e para (General
+                # Federal e um so, dado pelo CEO no
+                # /darlider). Rebaixar General -> Adjunto.
+                alvo_cargo = self._normalizar_cargo_org(
+                    nome, alvo_cargo)
+                if nome == "Polícia Civil":
+                    ordem = ["Membro", "Adjunto", "General Federal"]
+                    indice = ordem.index(alvo_cargo) \
+                        if alvo_cargo in ordem else 0
+                    if acao == "promover" and indice >= 1:
+                        return estado(), "", (
+                            "Adjunto já é o braço do General "
+                            "Federal. General só pelo CEO "
+                            "no /darlider."), {}
+                else:
+                    ordem = ["Membro", "Sub-líder", "Líder"]
+                    indice = ordem.index(alvo_cargo) \
+                        if alvo_cargo in ordem else 0
                 indice += 1 if acao == "promover" else -1
                 if indice < 0 or indice >= len(ordem):
                     return estado(), "", "Cargo já está no limite.", {}
@@ -1415,7 +1561,7 @@ grade = {}  # (celula_x, celula_z) -> set de websocket (Interest Mgmt)
 # Arena PvP: salas em memoria (somem se o servidor reiniciar).
 salas_arena = {}
 _proxima_sala = [1]
-ARMAS_ARENA = {"ak47", "ak_dourada", "g36c"}
+ARMAS_ARENA = {"ak47", "ak_dourada", "g36c", "pistola"}
 CLIPES_ROLL = {"roll_fwd", "roll_fwd_r", "roll_r", "roll_back_r",
                "roll_back", "roll_back_l", "roll_l", "roll_fwd_l"}
 CLIPES_MURRO = {"punch", "punch_heavy"}
@@ -1855,7 +2001,7 @@ def _no_interesse(quem_ve, alvo, ja_via):
     return dx * dx + dz * dz <= limite * limite
 
 
-def _enfileirar(ve_ws, item):
+def _enfileirar(ve_ws, item, importante=False):
     """Fila de envio por conexao (escritor unico): handler nunca
     espera rede de ninguem. item = texto, ou ("pos", id, texto)
     que COALESCENCIA: pos atrasado na fila e substituido pelo
@@ -1876,7 +2022,10 @@ def _enfileirar(ve_ws, item):
         ve["pos_fila"].pop(id_item, None)
         ve["fila"].put_nowait(("msg", texto))
         return
-    if ve["fila"].qsize() < 1000:
+    # importante (cargo de ADM, 01:09) nunca cai no teto
+    # da fila: aviso perdido prendia o ADM no "sem
+    # permissao" ate relogar.
+    if importante or ve["fila"].qsize() < 1000:
         ve["fila"].put_nowait(("msg", item))
 
 
@@ -2175,6 +2324,11 @@ async def atender(ws, *_args):
                       "organizacao": (org_conta or {}).get("nome", ""),
                       "org_cargo": (org_conta or {}).get("cargo", ""),
                       "cargo_adm": cargo_adm_conta,
+                      # Cliente novo avisa que entende cargos
+                      # de ADM (01:09); build antigo nao manda
+                      # a flag e o CEO e avisado ao dar ADM
+                      # pra quem esta online em versao antiga.
+                      "suporta_cargo_adm": bool(m.get("cargos_adm")),
                       "org_inicio": time.monotonic(), "radio_freq": 0,
                       "pos": None, "voz_tokens": VOZ_RAJADA,
                       "voz_ultimo": time.monotonic(), "arena_id": None,
@@ -2324,7 +2478,7 @@ async def atender(ws, *_args):
                                  if dar_adm else
                                  "Só o CEO pode tirar ADM.")}))
                     continue
-                alvo_id, alvo_usuario, cargo_novo, erro = \
+                alvo_id, alvo_usuario, cargo_novo, erro, aviso = \
                     await asyncio.to_thread(
                         banco.definir_cargo_adm,
                         str(m.get("usuario", ""))[:24], dar_adm)
@@ -2333,14 +2487,29 @@ async def atender(ws, *_args):
                         {"tipo": "cargo_adm_resultado",
                          "ok": False, "msg": erro}))
                     continue
-                msg_cargo = (
+                # Ja era ADM / ja nao era (aviso): nao e
+                # erro e o alvo online e REAVISADO abaixo
+                # do mesmo jeito (01:05) — era isso que
+                # prendia o amigo no "sem permissao" ate
+                # relogar quando o primeiro aviso nao
+                # tinha aplicado no celular dele.
+                msg_cargo = aviso or (
                     f"{alvo_usuario} agora é ADM."
                     if dar_adm else
                     f"Cargo de ADM removido de {alvo_usuario}.")
                 # Alvo online: cargo vale na hora, sem
-                # precisar relogar.
+                # precisar relogar. O resultado pro CEO diz
+                # o que aconteceu de verdade (01:09): ele
+                # deu ADM, o amigo seguiu sem permissao e
+                # ninguem sabia se era versao antiga do
+                # jogo, conta errada ou aviso perdido.
+                alvo_online = False
+                alvo_suporta = False
                 for ws_alvo, j_alvo in list(jogadores.items()):
                     if j_alvo.get("id") == alvo_id:
+                        alvo_online = True
+                        alvo_suporta = bool(
+                            j_alvo.get("suporta_cargo_adm"))
                         j_alvo["cargo_adm"] = cargo_novo
                         _enfileirar(ws_alvo, json.dumps(
                             {"tipo": "cargo_adm_atualizado",
@@ -2348,7 +2517,25 @@ async def atender(ws, *_args):
                              "msg": ("Você agora é ADM."
                                      if dar_adm else
                                      "Seu cargo de ADM "
-                                     "foi removido.")}))
+                                     "foi removido.")}),
+                            importante=True)
+                if alvo_online and alvo_suporta:
+                    msg_cargo += (
+                        " Ele foi avisado online, vale na hora."
+                        if dar_adm else
+                        " Ele foi avisado online.")
+                elif alvo_online:
+                    msg_cargo += (
+                        " MAS ele está numa versão antiga do "
+                        "jogo: manda ele atualizar pro APK "
+                        "novo, senão o comando dele segue sem "
+                        "permissão." if dar_adm else
+                        " Ele está numa versão antiga do jogo.")
+                else:
+                    msg_cargo += (
+                        " Ele está offline: vale quando ele "
+                        "entrar no jogo." if dar_adm else
+                        " Ele está offline.")
                 await ws.send(json.dumps(
                     {"tipo": "cargo_adm_resultado",
                      "ok": True, "msg": msg_cargo,
@@ -2376,7 +2563,17 @@ async def atender(ws, *_args):
                     await ws.send(json.dumps(
                         {"tipo": "organizacao_erro", "msg": erro}))
                     continue
-                await _enviar_organizacao(ws, eu, msg_org, estado)
+                # General Federal novo (15:43): cliente
+                # teleporta direto pra garagem da DP. So
+                # na transicao ("agora"), nao se ja era.
+                extras_lider = (
+                    {"teleportar_garagem_dp": True}
+                    if tipo == "organizacao_lider_policia"
+                    and bool(m.get("dar", False))
+                    and msg_org.startswith("Você agora")
+                    else None)
+                await _enviar_organizacao(
+                    ws, eu, msg_org, estado, extras_lider)
                 await _espalhar_organizacao(
                     {nome_antes, eu.get("organizacao", "")}, msg_org,
                     menos=ws)
@@ -2408,8 +2605,10 @@ async def atender(ws, *_args):
                              "convite": convite}))
                 msg_convite = (
                     f"Convite enviado para {alvo_usuario} ser "
-                    f"líder da {convite['organizacao']}. "
-                    "Ele precisa aceitar.")
+                    + ("o General Federal da Polícia Civil. "
+                       if convite['organizacao'] == "Polícia Civil"
+                       else f"líder da {convite['organizacao']}. ")
+                    + "Ele precisa aceitar.")
                 if not alvo_online:
                     msg_convite += (
                         " Ele recebe quando entrar "
@@ -2466,8 +2665,13 @@ async def atender(ws, *_args):
                      "ok": True, "msg": msg_org,
                      "limpar_convite": True}))
                 if aceitou:
+                    # General Federal novo (15:43): direto
+                    # pra garagem da DP ao aceitar.
                     await _enviar_organizacao(
-                        ws, eu, msg_org, estado)
+                        ws, eu, msg_org, estado,
+                        {"teleportar_garagem_dp": True}
+                        if nome_org == "Polícia Civil"
+                        else None)
                     await _espalhar_organizacao(
                         {nome_antes, nome_org}, msg_org, menos=ws)
                 # Avisa o ADM que convidou (se nao for ele
@@ -2487,6 +2691,20 @@ async def atender(ws, *_args):
                                         if aceitou else
                                         "recusou ser líder da ")
                                      + nome_org + ".")}))
+            elif tipo == "delegacia_acesso":
+                # Elevador da delegacia: permissao conferida
+                # aqui, antes do cliente teleportar.
+                try:
+                    piso_del = int(m.get("piso", 0))
+                except (TypeError, ValueError):
+                    piso_del = 0
+                ok_del, msg_del, cargo_del = await asyncio.to_thread(
+                    banco.acesso_delegacia, eu["id"], piso_del,
+                    eu.get("usuario", ""))
+                await ws.send(json.dumps({
+                    "tipo": "delegacia_acesso_resultado",
+                    "piso": piso_del, "ok": ok_del,
+                    "msg": msg_del, "cargo": cargo_del}))
             elif tipo == "organizacao_acao":
                 # Todas as opcoes do painel da faccao: o
                 # servidor valida cargo/saldo/posicao e devolve
@@ -2542,6 +2760,25 @@ async def atender(ws, *_args):
                     msg["tablet"] = bool(m.get("tablet", False))
                     msg["vara"] = bool(m.get("vara", False))
                     msg["pescando"] = bool(m.get("pescando", False))
+                    # Sirene da viatura: o outro ouve igual
+                    # (modo/manual/buzina validados, so viatura).
+                    msg["sirene"] = bool(m.get("sirene", False)) and carro == "viatura"
+                    msg["giroflex"] = bool(m.get("giroflex", False)) and carro == "viatura"
+                    _modo_sirene = _texto_curto(m.get("sirene_modo"), 12)
+                    msg["sirene_modo"] = _modo_sirene if (
+                        carro == "viatura" and _modo_sirene in (
+                            "giroflex", "wail", "yelp", "hilo",
+                            "phaser", "piercer", "manual")) else ""
+                    try:
+                        msg["sirene_manual"] = max(0.0, min(1.0,
+                            float(m.get("sirene_manual", 0.0) or 0.0))) \
+                            if carro == "viatura" else 0.0
+                    except (TypeError, ValueError):
+                        msg["sirene_manual"] = 0.0
+                    _buzina = _texto_curto(m.get("buzina"), 8)
+                    msg["buzina"] = _buzina if (
+                        carro == "viatura"
+                        and _buzina in ("air", "horn")) else ""
                     # Entrar/sair do carro: fase, porta e pose sentada.
                     msg["carro_fase"] = max(0, min(3, int(m.get("carro_fase", 0) or 0)))
                     msg["porta"] = max(0.0, min(1.0, _num(m, "porta", 1.0)))
