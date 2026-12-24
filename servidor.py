@@ -127,6 +127,14 @@ PRECOS_PEIXE = {
 PEIXE_INTERVALO_MIN_S = 4
 PEIXE_TETO_MOCHILA = 60
 
+# Cargos de ADM (Amado 2026-12-23 23:13): CEO e so a
+# conta dele (Maria) — so o CEO usa /daradm, /tiraradm e
+# /darlider//tiralider de organizacao. ADM e o cargo que
+# o CEO da com /daradm nome, salvo na conta: usa os
+# comandos de ADM (/voar, /teste), mas NAO da ADM pra
+# ninguem e NAO da lider de organizacao. Sem cargo = "".
+CONTA_CEO = "maria"
+
 
 class BancoContas:
     """Contas em Postgres (DATABASE_URL) ou SQLite local (fallback).
@@ -193,7 +201,8 @@ class BancoContas:
                         "dinheiro_sujo BIGINT NOT NULL DEFAULT 0, "
                         "roubo_caixinha_em BIGINT NOT NULL DEFAULT 0, "
                         "peixes TEXT NOT NULL DEFAULT '{}', "
-                        "peixe_ultimo BIGINT NOT NULL DEFAULT 0)"
+                        "peixe_ultimo BIGINT NOT NULL DEFAULT 0, "
+                        "cargo_adm TEXT NOT NULL DEFAULT '')"
                     )
                     # Banco antigo (sem a coluna): migra sem perder contas.
                     cur.execute(
@@ -222,6 +231,10 @@ class BancoContas:
                     cur.execute(
                         "ALTER TABLE contas ADD COLUMN IF NOT EXISTS "
                         "peixe_ultimo BIGINT NOT NULL DEFAULT 0"
+                    )
+                    cur.execute(
+                        "ALTER TABLE contas ADD COLUMN IF NOT EXISTS "
+                        "cargo_adm TEXT NOT NULL DEFAULT ''"
                     )
                     cur.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS contas_usuario_lower_idx "
@@ -305,7 +318,8 @@ class BancoContas:
                     "dinheiro_sujo INTEGER NOT NULL DEFAULT 0, "
                     "roubo_caixinha_em INTEGER NOT NULL DEFAULT 0, "
                     "peixes TEXT NOT NULL DEFAULT '{}', "
-                    "peixe_ultimo INTEGER NOT NULL DEFAULT 0)"
+                    "peixe_ultimo INTEGER NOT NULL DEFAULT 0, "
+                    "cargo_adm TEXT NOT NULL DEFAULT '')"
                 )
                 colunas = [linha[1] for linha in
                            self.conn.execute("PRAGMA table_info(contas)")]
@@ -336,6 +350,10 @@ class BancoContas:
                     self.conn.execute(
                         "ALTER TABLE contas ADD COLUMN peixe_ultimo "
                         "INTEGER NOT NULL DEFAULT 0")
+                if "cargo_adm" not in colunas:
+                    self.conn.execute(
+                        "ALTER TABLE contas ADD COLUMN cargo_adm "
+                        "TEXT NOT NULL DEFAULT ''")
                 self.conn.execute(
                     "CREATE TABLE IF NOT EXISTS organizacoes ("
                     "nome TEXT PRIMARY KEY, tipo TEXT NOT NULL, "
@@ -479,6 +497,65 @@ class BancoContas:
         if not linha or not hmac.compare_digest(hash_senha(senha, linha[1]), linha[2]):
             return None, "Usuário ou senha errados."
         return linha[0], None
+
+    def cargo_adm_do_usuario(self, uid, usuario=""):
+        """Cargo de ADM da conta: "CEO" (so Maria), "ADM"
+        (dado pelo CEO com /daradm, salvo na conta) ou ""
+        (jogador comum)."""
+        if str(usuario or "").strip().lower() == CONTA_CEO:
+            return "CEO"
+        def op():
+            linhas, _ = self._sql(
+                "SELECT cargo_adm FROM contas WHERE id = ?",
+                (uid,))
+            return linhas
+        try:
+            linhas = self._rodar(op)
+        except Exception as e:
+            print(f"[cargo] erro ao buscar: {type(e).__name__}: {e}",
+                  flush=True)
+            return ""
+        if linhas and str(linhas[0][0] or "").strip().upper() == "ADM":
+            return "ADM"
+        return ""
+
+    def definir_cargo_adm(self, alvo_nome, dar):
+        """CEO: /daradm nome poe ADM na conta, /tiraradm
+        nome tira. CEO (Maria) nao muda nunca. Devolve
+        (alvo_id, alvo_usuario, cargo_novo, erro|None)."""
+        alvo_nome = str(alvo_nome or "").strip()[:24]
+        if len(alvo_nome) < 3:
+            return 0, "", "", "Escreve o nome da conta do jogador."
+        if alvo_nome.lower() == CONTA_CEO:
+            return 0, alvo_nome, "CEO", (
+                "A conta Maria já é CEO. "
+                "CEO não se dá nem se tira.")
+        def op():
+            alvo, _ = self._sql(
+                "SELECT id, usuario, cargo_adm FROM contas "
+                "WHERE lower(usuario) = lower(?)", (alvo_nome,))
+            if not alvo:
+                return 0, "", "", "Conta não encontrada."
+            alvo_id = int(alvo[0][0])
+            alvo_usuario = str(alvo[0][1])
+            atual = str(alvo[0][2] or "").strip().upper()
+            if dar and atual == "ADM":
+                return alvo_id, alvo_usuario, "ADM", (
+                    f"{alvo_usuario} já é ADM.")
+            if not dar and atual != "ADM":
+                return alvo_id, alvo_usuario, "", (
+                    f"{alvo_usuario} não é ADM.")
+            novo = "ADM" if dar else ""
+            self._sql(
+                "UPDATE contas SET cargo_adm = ? WHERE id = ?",
+                (novo, alvo_id))
+            return alvo_id, alvo_usuario, novo, None
+        try:
+            return self._rodar(op)
+        except Exception as e:
+            print(f"[cargo] erro definir: {type(e).__name__}: {e}",
+                  flush=True)
+            return 0, "", "", "Cargo de ADM indisponível agora."
 
     def buscar_visual(self, uid):
         """Aparencia salva na conta (dict) ou None."""
@@ -2092,9 +2169,12 @@ async def atender(ws, *_args):
                     banco.organizacao_do_usuario, uid)
                 convite_conta = await asyncio.to_thread(
                     banco.convite_lider_do_usuario, uid)
+                cargo_adm_conta = await asyncio.to_thread(
+                    banco.cargo_adm_do_usuario, uid, usuario)
                 eu = {"id": uid, "usuario": usuario, "visual": visual_conta,
                       "organizacao": (org_conta or {}).get("nome", ""),
                       "org_cargo": (org_conta or {}).get("cargo", ""),
+                      "cargo_adm": cargo_adm_conta,
                       "org_inicio": time.monotonic(), "radio_freq": 0,
                       "pos": None, "voz_tokens": VOZ_RAJADA,
                       "voz_ultimo": time.monotonic(), "arena_id": None,
@@ -2114,6 +2194,7 @@ async def atender(ws, *_args):
                             "banco_saldo": saldo_conta,
                             "dinheiro_sujo": sujo_conta,
                             "peixes": peixes_conta,
+                            "cargo_adm": cargo_adm_conta,
                             "organizacao": _org_com_online(org_conta)}
                 if convite_conta:
                     resposta["convite_lider"] = convite_conta
@@ -2230,15 +2311,59 @@ async def atender(ws, *_args):
                          "msg": ("Vendeu os peixes por R$ "
                                  + f"{valor:,}".replace(",", ".")
                                  + ". Caiu na carteira.")}))
+            elif tipo in ("dar_adm", "tirar_adm"):
+                # Cargos de ADM (23:13): so o CEO (Maria)
+                # da/tira ADM. ADM nao da ADM pra ninguem.
+                dar_adm = tipo == "dar_adm"
+                if str(eu.get("usuario", "")).strip().lower() \
+                        != CONTA_CEO:
+                    await ws.send(json.dumps(
+                        {"tipo": "cargo_adm_resultado",
+                         "ok": False,
+                         "msg": ("Só o CEO pode dar ADM."
+                                 if dar_adm else
+                                 "Só o CEO pode tirar ADM.")}))
+                    continue
+                alvo_id, alvo_usuario, cargo_novo, erro = \
+                    await asyncio.to_thread(
+                        banco.definir_cargo_adm,
+                        str(m.get("usuario", ""))[:24], dar_adm)
+                if erro:
+                    await ws.send(json.dumps(
+                        {"tipo": "cargo_adm_resultado",
+                         "ok": False, "msg": erro}))
+                    continue
+                msg_cargo = (
+                    f"{alvo_usuario} agora é ADM."
+                    if dar_adm else
+                    f"Cargo de ADM removido de {alvo_usuario}.")
+                # Alvo online: cargo vale na hora, sem
+                # precisar relogar.
+                for ws_alvo, j_alvo in list(jogadores.items()):
+                    if j_alvo.get("id") == alvo_id:
+                        j_alvo["cargo_adm"] = cargo_novo
+                        _enfileirar(ws_alvo, json.dumps(
+                            {"tipo": "cargo_adm_atualizado",
+                             "cargo_adm": cargo_novo,
+                             "msg": ("Você agora é ADM."
+                                     if dar_adm else
+                                     "Seu cargo de ADM "
+                                     "foi removido.")}))
+                await ws.send(json.dumps(
+                    {"tipo": "cargo_adm_resultado",
+                     "ok": True, "msg": msg_cargo,
+                     "usuario": alvo_usuario,
+                     "cargo_adm": cargo_novo}))
             elif tipo in ("organizacao_lider",
                           "organizacao_lider_policia"):
                 # /darlider//tiralider (Franca) e
-                # /darliderpolicia//tiraliderpolicia: so a
-                # conta ADM Maria, conferido no servidor.
+                # /darliderpolicia//tiraliderpolicia: so o
+                # CEO (conta Maria), conferido no servidor.
+                # ADM nao da lider de organizacao (23:13).
                 if str(eu.get("usuario", "")).strip().lower() != "maria":
                     await ws.send(json.dumps(
                         {"tipo": "organizacao_erro",
-                         "msg": "Sem permissão ADM."}))
+                         "msg": "Só o CEO pode dar líder de organização."}))
                     continue
                 nome_antes = eu.get("organizacao", "")
                 estado, msg_org, erro = await asyncio.to_thread(
@@ -2256,13 +2381,13 @@ async def atender(ws, *_args):
                     {nome_antes, eu.get("organizacao", "")}, msg_org,
                     menos=ws)
             elif tipo == "convite_lider":
-                # Painel /darlider (17:47): so ADM Maria
-                # convida; jogador so vira lider se aceitar.
+                # Painel /darlider (17:47): so o CEO convida;
+                # jogador so vira lider se aceitar. ADM nao.
                 if str(eu.get("usuario", "")).strip().lower() != "maria":
                     await ws.send(json.dumps(
                         {"tipo": "convite_lider_resultado",
                          "ok": False,
-                         "msg": "Sem permissão ADM."}))
+                         "msg": "Só o CEO pode dar líder de organização."}))
                     continue
                 convite, alvo_id, alvo_usuario, erro = \
                     await asyncio.to_thread(
@@ -2293,14 +2418,14 @@ async def atender(ws, *_args):
                     {"tipo": "convite_lider_resultado",
                      "ok": True, "msg": msg_convite}))
             elif tipo == "tirar_lider":
-                # Painel /tiralider (18:04): so ADM Maria
-                # tira; jogador sai da lideranca na hora,
+                # Painel /tiralider (18:04): so o CEO tira;
+                # jogador sai da lideranca na hora,
                 # sem aceite, e e avisado se estiver online.
                 if str(eu.get("usuario", "")).strip().lower() != "maria":
                     await ws.send(json.dumps(
                         {"tipo": "convite_lider_resultado",
                          "ok": False,
-                         "msg": "Sem permissão ADM."}))
+                         "msg": "Só o CEO pode dar líder de organização."}))
                     continue
                 nome_org_t = str(m.get("organizacao", ""))[:40]
                 alvo_id, alvo_usuario, erro = \
