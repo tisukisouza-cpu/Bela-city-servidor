@@ -626,6 +626,56 @@ class BancoContas:
         except Exception as e:
             print(f"[banco] erro ao salvar visual: {type(e).__name__}: {e}", flush=True)
 
+    def definir_skin_vip(self, alvo_nome, skin):
+        """ADM/CEO: /setarskin nome seta a skin VIP na
+        conta do alvo, /setarskin nome tirar remove
+        (Amado 2026-12-26 11:11). Grava dentro do visual
+        salvo (skin_vip conforme o genero salvo: feminina
+        recebe shirouz_fem, masculino shirouz); tirar
+        volta o personagem
+        original com a roupa que estava salva. Devolve
+        (alvo_id, alvo_usuario, skin_nova, visual, erro).
+        """
+        alvo_nome = " ".join(str(alvo_nome or "").split())[:24]
+        if len(alvo_nome) < 3:
+            return 0, "", "", None, \
+                "Escreve o nome da conta do jogador."
+        quer_skin = skin in ("shirouz", "shirouz_fem")
+        def op():
+            alvo, _ = self._sql(
+                "SELECT id, usuario, visual FROM contas "
+                "WHERE lower(usuario) = lower(?)", (alvo_nome,))
+            if not alvo:
+                return 0, "", "", None, "Conta não encontrada."
+            alvo_id = int(alvo[0][0])
+            alvo_usuario = str(alvo[0][1])
+            visual = {}
+            if alvo[0][2]:
+                try:
+                    bruto = json.loads(alvo[0][2])
+                    visual = sanitizar_visual(bruto) or {}
+                except (ValueError, TypeError):
+                    visual = {}
+            if quer_skin:
+                skin = ("shirouz_fem" if visual.get(
+                    "genero") == "feminina" else "shirouz")
+                visual["genero"] = ("feminina" if skin
+                    == "shirouz_fem" else "masculino")
+            else:
+                skin = "nenhuma"
+            visual["skin_vip"] = skin
+            self._sql(
+                "UPDATE contas SET visual = ? WHERE id = ?",
+                (json.dumps(visual), alvo_id))
+            return alvo_id, alvo_usuario, skin, visual, None
+        try:
+            return self._rodar(op)
+        except Exception as e:
+            print(f"[skin] erro definir: {type(e).__name__}: {e}",
+                  flush=True)
+            return 0, "", "", None, \
+                "Skin VIP indisponível agora."
+
     def buscar_dinheiro(self, uid):
         """(carteira, saldo do banco) salvos na conta."""
         def op():
@@ -1934,6 +1984,7 @@ CHAVES_VISUAL = {
     "genero", "pele", "cabelo", "cor_cabelo", "topo", "baixo", "calcado",
     "mascara", "cordao", "batom", "sombra",
     "masc_topo", "masc_baixo", "masc_calcado", "masc_cabelo", "masc_mascara",
+    "skin_vip",
 }
 CHAVES_VISUAL_DICT = {"tatuagens_fem", "tatuagens_masc"}
 
@@ -2453,6 +2504,20 @@ async def atender(ws, *_args):
             elif tipo == "visual":
                 visual = sanitizar_visual(m.get("aparencia"))
                 if visual:
+                    # Skin VIP e SO do servidor (11:11): o
+                    # cliente comum nao se seta skin mandando
+                    # visual; vale a que ADM/CEO gravou na
+                    # conta (eu["visual"] atual).
+                    skin_atual = (eu.get("visual") or {}).get(
+                        "skin_vip", "nenhuma")
+                    visual["skin_vip"] = \
+                        skin_atual if skin_atual in \
+                        ("shirouz", "shirouz_fem") \
+                        else "nenhuma"
+                    if visual["skin_vip"] == "shirouz":
+                        visual["genero"] = "masculino"
+                    elif visual["skin_vip"] == "shirouz_fem":
+                        visual["genero"] = "feminina"
                     eu["visual"] = visual
                     await asyncio.to_thread(banco.salvar_visual, eu["id"], visual)
                     await _mandar_interesse(
@@ -2614,6 +2679,86 @@ async def atender(ws, *_args):
                      "ok": True, "msg": msg_cargo,
                      "usuario": alvo_usuario,
                      "cargo_adm": cargo_novo}))
+            elif tipo == "setar_skin":
+                # /setarskin nome [tirar] (Amado 2026-12-26
+                # 11:11): SO ADM/CEO seta/remove a skin VIP
+                # no jogador alvo. Grava na conta, alvo
+                # online aplica na hora e quem ve ele
+                # recebe o visual novo.
+                if eu.get("cargo_adm") not in ("CEO", "ADM"):
+                    await ws.send(json.dumps(
+                        {"tipo": "skin_vip_resultado",
+                         "ok": False,
+                         "msg": "Só ADM/CEO pode setar "
+                                "skin VIP."}))
+                    continue
+                alvo_id, alvo_usuario, skin_nova, \
+                    visual_novo, erro = \
+                    await asyncio.to_thread(
+                        banco.definir_skin_vip,
+                        str(m.get("usuario", ""))[:24],
+                        str(m.get("skin", "")))
+                if erro:
+                    await ws.send(json.dumps(
+                        {"tipo": "skin_vip_resultado",
+                         "ok": False, "msg": erro}))
+                    continue
+                setou = skin_nova in ("shirouz",
+                                      "shirouz_fem")
+                msg_skin = (
+                    f"Skin VIP setada em {alvo_usuario}."
+                    if setou else
+                    f"Skin VIP removida de {alvo_usuario}.")
+                alvo_online = False
+                for ws_alvo, j_alvo in list(jogadores.items()):
+                    if j_alvo.get("id") == alvo_id:
+                        alvo_online = True
+                        j_alvo["visual"] = visual_novo
+                        _enfileirar(ws_alvo, json.dumps(
+                            {"tipo": "skin_vip_atualizada",
+                             "skin_vip": skin_nova,
+                             "aparencia": visual_novo,
+                             "msg": ("Você recebeu a "
+                                     "skin VIP." if setou
+                                     else "Sua skin VIP "
+                                          "foi removida.")}),
+                            importante=True)
+                        await _mandar_interesse(
+                            {"tipo": "visual",
+                             "id": alvo_id,
+                             "aparencia": visual_novo},
+                            j_alvo)
+                msg_skin += (
+                    " Ele foi avisado online, vale na hora."
+                    if alvo_online else
+                    " Ele está offline: vale quando ele "
+                    "entrar no jogo.")
+                await ws.send(json.dumps(
+                    {"tipo": "skin_vip_resultado",
+                     "ok": True, "msg": msg_skin,
+                     "usuario": alvo_usuario,
+                     "skin_vip": skin_nova}))
+            elif tipo == "tirar_skin_loja":
+                # Voltar ao personagem original na BELA
+                # MODAS (Amado 2026-12-26 11:13): unico
+                # caminho do jogador tirar a propria skin
+                # VIP. So dele mesmo, nunca de outro.
+                alvo_id, alvo_usuario, skin_nova, \
+                    visual_novo, erro = \
+                    await asyncio.to_thread(
+                        banco.definir_skin_vip,
+                        str(eu.get("usuario", "")), "nenhuma")
+                if not erro:
+                    eu["visual"] = visual_novo
+                    await _mandar_interesse(
+                        {"tipo": "visual", "id": eu["id"],
+                         "aparencia": visual_novo}, eu)
+                    await ws.send(json.dumps(
+                        {"tipo": "skin_vip_atualizada",
+                         "skin_vip": "nenhuma",
+                         "aparencia": visual_novo,
+                         "msg": "Você voltou ao "
+                                "personagem original."}))
             elif tipo in ("organizacao_lider",
                           "organizacao_lider_policia"):
                 # /darlider//tiralider (Franca) e
