@@ -1741,6 +1741,7 @@ def _buscar_youtube(consulta):
 
 def _sala_publica(sala):
     return {"id": sala["id"], "nome": sala["nome"], "modo": sala["modo"],
+            "tipo": sala.get("tipo", "time"),
             "tempo": sala["tempo"], "partidas": sala["partidas"],
             "arma": sala["arma"], "mapa": sala.get("mapa", "arena1"),
             "tem_senha": bool(sala["senha"]),
@@ -1773,6 +1774,13 @@ async def _sair_arena(ws, eu, avisar=True):
                 pass
         if not sala["membros"]:
             salas_arena.pop(sid, None)
+        elif sala.get("tipo") == "ffa":
+            # Cada um por si: sobrou um so jogando, ele
+            # vence; aguardando continua esperando gente.
+            if sala.get("estado") == "jogando" \
+                    and len(sala["membros"]) < 2:
+                vid, vnome = _vencedor_ffa(sala)
+                await _fim_arena(sala, "", vid, vnome)
         elif sala.get("estado") == "jogando":
             # Um time ficou sem ninguem: partida acaba.
             if _membros_time(sala, "A") == 0:
@@ -1783,7 +1791,26 @@ async def _sair_arena(ws, eu, avisar=True):
         await _mandar_salas()
 
 
-async def _fim_arena(sala, vencedor):
+def _placar_ffa(sala):
+    # Placar individual do cada um por si (Amado
+    # 2026-12-26 02:30): nome, abates e mortes de cada
+    # um, ordenado por abates (desempate: menos mortes).
+    linhas = [{"id": jogadores[w]["id"], "nome": i.get("nome", "Jogador"),
+               "abates": i.get("abates", 0), "mortes": i.get("mortes", 0)}
+              for w, i in sala["membros"].items() if w in jogadores]
+    linhas.sort(key=lambda x: (-x["abates"], x["mortes"]))
+    return linhas
+
+
+def _vencedor_ffa(sala):
+    # (id, nome) de quem lidera o cada um por si.
+    linhas = _placar_ffa(sala)
+    if not linhas:
+        return 0, ""
+    return linhas[0]["id"], linhas[0]["nome"]
+
+
+async def _fim_arena(sala, vencedor, vencedor_id=0, vencedor_nome=""):
     for ws in list(sala["membros"]):
         j = jogadores.get(ws)
         if j:
@@ -1791,6 +1818,11 @@ async def _fim_arena(sala, vencedor):
         try:
             await ws.send(json.dumps({
                 "tipo": "arena_fim", "vencedor": vencedor,
+                "tipo_partida": sala.get("tipo", "time"),
+                "vencedor_id": vencedor_id,
+                "vencedor_nome": vencedor_nome,
+                "placar": _placar_ffa(sala)
+                if sala.get("tipo") == "ffa" else [],
                 "placar_a": sala["placar_a"], "placar_b": sala["placar_b"]}))
         except Exception:
             pass
@@ -1851,12 +1883,48 @@ async def _liberar_round(sid, round_num):
             or sala.get("estado") != "contagem":
         return
     if time.time() >= sala["fim"]:
-        vencedor = "A" if sala["placar_a"] >= sala["placar_b"] else "B"
-        await _fim_arena(sala, vencedor)
+        if sala.get("tipo") == "ffa":
+            vid, vnome = _vencedor_ffa(sala)
+            await _fim_arena(sala, "", vid, vnome)
+        else:
+            vencedor = "A" if sala["placar_a"] >= sala["placar_b"] else "B"
+            await _fim_arena(sala, vencedor)
         return
     sala["estado"] = "jogando"
     await _avisar_sala(sala, {"tipo": "arena_round_inicio",
                               "round": round_num})
+
+
+async def _renascer_ffa(sid, ws_alvo):
+    # Cada um por si: morreu, renasce na arena em 3 s
+    # (vida cheia; o cliente teleporta pro ponto longe).
+    await asyncio.sleep(3)
+    sala = salas_arena.get(sid)
+    if not sala or sala.get("tipo") != "ffa":
+        return
+    info = sala["membros"].get(ws_alvo)
+    j = jogadores.get(ws_alvo)
+    if info is None or j is None or info.get("vivo", True):
+        return
+    if sala.get("estado") not in ("jogando", "contagem"):
+        return
+    info["vivo"] = True
+    j["arena_hp"] = 100
+    await _avisar_sala(sala, {"tipo": "arena_renasceu", "id": j["id"]})
+
+
+async def _fim_por_tempo_ffa(sid):
+    # Cada um por si fecha no tempo pra todo mundo junto:
+    # vence quem tem mais abates.
+    sala = salas_arena.get(sid)
+    if not sala:
+        return
+    await asyncio.sleep(max(0.0, sala["fim"] - time.time()))
+    sala = salas_arena.get(sid)
+    if not sala or sala.get("tipo") != "ffa" or not sala["membros"]:
+        return
+    vid, vnome = _vencedor_ffa(sala)
+    await _fim_arena(sala, "", vid, vnome)
 
 
 # Chaves de aparencia aceitas (as mesmas vars personagem_* do
@@ -2858,9 +2926,13 @@ async def atender(ws, *_args):
                     if sala and sala.get("estado") == "jogando" \
                             and eu.get("arena_hp", 0) > 0:
                         if time.time() >= sala["fim"]:
-                            vencedor = ("A" if sala["placar_a"] >= sala["placar_b"]
-                                        else "B")
-                            await _fim_arena(sala, vencedor)
+                            if sala.get("tipo") == "ffa":
+                                vid, vnome = _vencedor_ffa(sala)
+                                await _fim_arena(sala, "", vid, vnome)
+                            else:
+                                vencedor = ("A" if sala["placar_a"] >= sala["placar_b"]
+                                            else "B")
+                                await _fim_arena(sala, vencedor)
                         else:
                             try:
                                 alvo_id = int(m.get("alvo", 0))
@@ -2881,6 +2953,7 @@ async def atender(ws, *_args):
                                 longe = bool(pos_eu and pos_outro and
                                     sum((a - b) ** 2 for a, b in zip(pos_eu, pos_outro)) > 130.0 ** 2)
                                 if (outro and outro["id"] == alvo_id and not longe
+                                        and outro["id"] != eu["id"]
                                         and info["time"] != eu["arena_time"]
                                         and info.get("vivo", True)):
                                     headshot = bool(m.get("headshot"))
@@ -2890,6 +2963,13 @@ async def atender(ws, *_args):
                                     if morreu:
                                         outro["arena_hp"] = 0
                                         info["vivo"] = False
+                                    eh_ffa = sala.get("tipo") == "ffa"
+                                    if morreu and eh_ffa:
+                                        info["mortes"] = info.get("mortes", 0) + 1
+                                        meu_info = sala["membros"].get(ws)
+                                        if meu_info is not None:
+                                            meu_info["abates"] = \
+                                                meu_info.get("abates", 0) + 1
                                     aviso = {"tipo": "arena_dano",
                                              "atirador": eu["id"],
                                              "dano": 100 if headshot else 10,
@@ -2897,13 +2977,31 @@ async def atender(ws, *_args):
                                              "hp": outro["arena_hp"],
                                              "morreu": morreu,
                                              "headshot": headshot,
+                                             "placar": _placar_ffa(sala)
+                                             if eh_ffa else [],
                                              "placar_a": sala["placar_a"],
                                              "placar_b": sala["placar_b"]}
                                     await _avisar_sala(sala, aviso)
-                                    # Wipe do time alvo = round do
-                                    # atirador (1x1: morreu, acabou).
-                                    if morreu and _vivos_time(
+                                    if morreu and eh_ffa:
+                                        # Cada um por si: bateu os
+                                        # abates vence; senao o
+                                        # morto renasce em 3 s.
+                                        meu_info = sala["membros"].get(ws)
+                                        if meu_info is not None and \
+                                                meu_info.get("abates", 0) \
+                                                >= sala["partidas"]:
+                                            await _fim_arena(
+                                                sala, "", eu["id"],
+                                                meu_info.get("nome", ""))
+                                        else:
+                                            asyncio.create_task(
+                                                _renascer_ffa(
+                                                    sala["id"], outro_ws))
+                                    elif morreu and _vivos_time(
                                             sala, info["time"]) == 0:
+                                        # Wipe do time alvo = round
+                                        # do atirador (1x1: morreu,
+                                        # acabou).
                                         await _round_acabou(
                                             sala, eu["arena_time"])
                                     break
@@ -2930,9 +3028,17 @@ async def atender(ws, *_args):
                         mapa = str(m.get("mapa", "arena1"))
                         if mapa not in ("arena1", "arena2"):
                             mapa = "arena1"
+                        # Cada um por si (Amado 2026-12-26
+                        # 02:30): todos contra todos, placar
+                        # individual, renasce na arena.
+                        # Cliente velho nao manda: times.
+                        tipo_partida = "ffa" if str(
+                            m.get("tipo_partida", "time")) == "ffa" \
+                            else "time"
                         sid = _proxima_sala[0]
                         _proxima_sala[0] += 1
                         sala = {"id": sid, "nome": nome, "modo": modo,
+                                "tipo": tipo_partida,
                                 "tempo": tempo, "partidas": partidas,
                                 "arma": arma, "mapa": mapa,
                                 "senha": str(m.get("senha", ""))[:24],
@@ -2941,7 +3047,13 @@ async def atender(ws, *_args):
                                 "contagem_fim": 0,
                                 "fim": time.time() + tempo * 60}
                         salas_arena[sid] = sala
-                        time_jogador, slot = "A", 0
+                        if tipo_partida == "ffa":
+                            # Time unico por jogador: ninguem
+                            # e amigo de ninguem.
+                            time_jogador, slot = "F%d" % eu["id"], 0
+                            asyncio.create_task(_fim_por_tempo_ffa(sid))
+                        else:
+                            time_jogador, slot = "A", 0
                     else:
                         try:
                             sid = int(m.get("sala", 0))
@@ -2960,6 +3072,9 @@ async def atender(ws, *_args):
                                 {"tipo": "arena_erro", "msg": erro}))
                             await _mandar_salas(ws)
                             sala = None
+                        elif sala.get("tipo") == "ffa":
+                            time_jogador = "F%d" % eu["id"]
+                            slot = len(sala["membros"])
                         else:
                             na = sum(1 for i in sala["membros"].values()
                                      if i["time"] == "A")
@@ -2967,8 +3082,11 @@ async def atender(ws, *_args):
                             time_jogador = "A" if na <= nb else "B"
                             slot = na if time_jogador == "A" else nb
                     if sala is not None:
-                        sala["membros"][ws] = {"time": time_jogador,
-                                               "slot": slot, "vivo": True}
+                        sala["membros"][ws] = {
+                            "time": time_jogador, "slot": slot,
+                            "vivo": True,
+                            "nome": str(eu.get("usuario", "Jogador"))[:24],
+                            "abates": 0, "mortes": 0}
                         eu["arena_id"] = sala["id"]
                         eu["arena_time"] = time_jogador
                         eu["arena_hp"] = 100
@@ -2982,7 +3100,10 @@ async def atender(ws, *_args):
                             "membros": [
                                 {"id": jogadores[w]["id"],
                                  "time": i["time"], "slot": i["slot"],
-                                 "vivo": i.get("vivo", True)}
+                                 "vivo": i.get("vivo", True),
+                                 "nome": i.get("nome", "Jogador"),
+                                 "abates": i.get("abates", 0),
+                                 "mortes": i.get("mortes", 0)}
                                 for w, i in sala["membros"].items()
                                 if w in jogadores],
                             "restante": max(0, int(sala["fim"] - time.time()))}))
@@ -2991,7 +3112,10 @@ async def atender(ws, *_args):
                                 try:
                                     await outro.send(json.dumps({
                                         "tipo": "arena_jogador", "id": eu["id"],
-                                        "time": time_jogador, "slot": slot}))
+                                        "time": time_jogador, "slot": slot,
+                                        "nome": str(eu.get(
+                                            "usuario", "Jogador"))[:24],
+                                        "abates": 0, "mortes": 0}))
                                 except Exception:
                                     pass
                         await _mandar_salas()
@@ -2999,7 +3123,9 @@ async def atender(ws, *_args):
                         # oponente/equipes entrarem (sala cheia):
                         # ai contagem de 10 s e libera o round 1.
                         if sala.get("estado") == "aguardando" and len(
-                                sala["membros"]) >= sala["modo"] * 2:
+                                sala["membros"]) >= (
+                                2 if sala.get("tipo") == "ffa"
+                                else sala["modo"] * 2):
                             sala["estado"] = "contagem"
                             sala["contagem_fim"] = time.time() + 10
                             await _avisar_sala(sala, {
